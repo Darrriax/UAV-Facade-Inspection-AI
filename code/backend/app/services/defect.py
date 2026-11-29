@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.exceptions import NotFoundError
 from app.core.storage import StorageBackend
-from app.db.models import Defect, DefectGroup3D, DefectMap3D, Model3D
+from app.db.models import Defect, DefectMap3D
 from app.repositories.defect import DefectRepository
 from app.repositories.image import InspectionImageRepository
 from app.schemas.defect import (
@@ -101,24 +101,14 @@ class DefectService:
         return readings
 
     def _group_photo_counts(self, defects: Sequence[Defect]) -> dict[uuid.UUID, int]:
-        """Defect id -> photos of its physical defect, on each project's newest model.
+        """Defect id -> photos of its physical defect on the project's model.
 
-        Two queries for the whole list, not per defect: the newest model of each
-        project involved, then the map rows of these defects on those models. A
-        mask that is not on the current model (not confirmed yet, or dropped by
-        the mapping) simply has no entry.
+        One query for the whole list, not per defect. A project has one model
+        at most and a mask is in one group at most, so a defect's link row (if
+        any) is already the one on the current model. A mask that is not on the
+        model (not confirmed yet, or dropped by the mapping) has no entry.
         """
-        project_ids = {defect.image.project_id for defect in defects if defect.image is not None}
-        if not project_ids:
-            return {}
-        latest: dict[uuid.UUID, uuid.UUID] = {}
-        for model_id, project_id in self.session.execute(
-            select(Model3D.id, Model3D.project_id)
-            .where(Model3D.project_id.in_(project_ids))
-            .order_by(Model3D.created_at.desc(), Model3D.id)
-        ):
-            latest.setdefault(project_id, model_id)
-        if not latest:
+        if not defects:
             return {}
         # A group's photo count is the number of its source links.
         sizes = (
@@ -128,12 +118,8 @@ class DefectService:
         )
         rows = self.session.execute(
             select(DefectMap3D.defect_id, sizes.c.source_count)
-            .join(DefectGroup3D, DefectGroup3D.id == DefectMap3D.group_id)
             .join(sizes, sizes.c.group_id == DefectMap3D.group_id)
-            .where(
-                DefectMap3D.defect_id.in_([defect.id for defect in defects]),
-                DefectGroup3D.model_3d_id.in_(list(latest.values())),
-            )
+            .where(DefectMap3D.defect_id.in_([defect.id for defect in defects]))
         )
         return {defect_id: count for defect_id, count in rows}
 

@@ -83,7 +83,7 @@ class ReportService:
         return self.compose(project)[0]
 
     def compose(self, project: Project) -> tuple[ProjectReportRead, list[ReportEntry]]:
-        model = self.models.latest_for_project(project.id)
+        model = self.models.get_for_project(project.id)
         owner = project.owner
         inspector_name = (
             " ".join(part for part in (owner.first_name, owner.last_name) if part) or None

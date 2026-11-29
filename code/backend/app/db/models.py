@@ -5,7 +5,10 @@ closed value sets)::
 
     User 1──* Project 1─┬─* InspectionImage 1──* Defect 1──*┐
                         │                                  DefectMap3D
-                        └─* Model3D 1──* DefectGroup3D 1──*┘
+                        └─0..1 Model3D 1──* DefectGroup3D 1──*┘
+
+A project has at most one ``Model3D`` (``models_3d.project_id`` is unique): a
+rebuild updates that row in place instead of adding a second one.
 
 ``DefectMap3D`` is a pure association table (defect <-> 3D group): which 2D
 masks a physical defect on the mesh was built from. A group's source list and
@@ -278,8 +281,9 @@ class Project(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         cascade="all, delete-orphan",
         passive_deletes=True,
     )
-    models_3d: Mapped[list[Model3D]] = relationship(
+    model_3d: Mapped[Model3D | None] = relationship(
         back_populates="project",
+        uselist=False,
         cascade="all, delete-orphan",
         passive_deletes=True,
     )
@@ -428,18 +432,24 @@ class Defect(UUIDPrimaryKeyMixin, TimestampMixin, Base):
 
 
 class Model3D(UUIDPrimaryKeyMixin, TimestampMixin, Base):
-    """An uploaded ``.glb`` mesh of the inspected building."""
+    """The reconstructed ``.glb`` mesh of the inspected building.
+
+    One per project at most. A rebuild replaces the row's mesh in place (see
+    ``Model3DService.register``): keeping every past build as its own row only
+    left stale groups that no reader showed, since only the newest was active.
+    """
 
     __tablename__ = "models_3d"
 
     project_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("projects.id", ondelete="CASCADE"),
         nullable=False,
+        unique=True,
         index=True,
     )
     s3_path: Mapped[str] = mapped_column(String(1024), nullable=False)
 
-    project: Mapped[Project] = relationship(back_populates="models_3d")
+    project: Mapped[Project] = relationship(back_populates="model_3d")
     defect_groups: Mapped[list[DefectGroup3D]] = relationship(
         back_populates="model_3d",
         cascade="all, delete-orphan",

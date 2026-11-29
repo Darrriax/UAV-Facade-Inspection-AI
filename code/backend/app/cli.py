@@ -414,10 +414,10 @@ def _cmd_trim_models(args: argparse.Namespace) -> int:
     models that were reconstructed earlier - and for a deployment that wants to
     try stricter thresholds on a model it already has.
 
-    The object is overwritten **in place** rather than registered as a new
-    model. A new ``models_3d`` row would become the active one, and every
-    projected defect patch belongs to the previous row: the 3D page would lose
-    them. The coordinates do not change, so overwriting is safe - and the
+    The object is overwritten **in place** rather than registered again.
+    Registering replaces the project's model and drops its projected defect
+    patches until the next re-mapping, which a trim does not need: the
+    coordinates do not change, so overwriting is safe - and the
     untrimmed file is copied to ``<name>.original.glb`` first, which is also how
     an already trimmed object is recognised.
     """
@@ -440,7 +440,7 @@ def _cmd_trim_models(args: argparse.Namespace) -> int:
         project_ids = list(session.execute(statement).scalars().all())
         models = Model3DRepository(session)
         for project_id in project_ids:
-            model = models.latest_for_project(project_id)
+            model = models.get_for_project(project_id)
             if model is None:
                 continue
             key = model.s3_path
@@ -476,6 +476,55 @@ def _cmd_trim_models(args: argparse.Namespace) -> int:
         print("no stored models to trim", flush=True)
     print(f"done: {processed - failures} ok, {failures} failed", flush=True)
     return 0 if failures == 0 else 1
+
+
+def _cmd_prune_orphan_models(args: argparse.Namespace) -> int:
+    """List (and with ``--apply`` delete) 3D objects no current model uses.
+
+    Keys under ``projects/<id>/3d/`` are per project, not per model: a rebuild
+    overwrites the mesh and camera files in place. What is left behind is
+
+    * everything under ``3d/`` of a project that has no model (or no longer
+      exists), and
+    * ``3d/views/<group>.png`` stills of groups that are gone - every
+      re-mapping replaces the groups, and their ids with them.
+
+    **Dry run by default**: nothing is deleted. Objects outside ``3d/`` are
+    never considered.
+    """
+    from app.db.models import DefectGroup3D, Model3D
+
+    storage = get_model_storage()
+    with SessionLocal() as session:
+        with_model = {str(value) for value in session.execute(select(Model3D.project_id)).scalars()}
+        groups = {str(value) for value in session.execute(select(DefectGroup3D.id)).scalars()}
+
+    orphans: list[tuple[str, int]] = []
+    paginator = storage.client.get_paginator("list_objects_v2")
+    for page in paginator.paginate(Bucket=storage.bucket, Prefix="projects/"):
+        for item in page.get("Contents", []):
+            key = item["Key"]
+            parts = key.split("/")
+            if len(parts) < 4 or parts[2] != "3d":
+                continue
+            if parts[1] not in with_model:
+                orphans.append((key, item["Size"]))
+            elif len(parts) == 5 and parts[3] == "views" and parts[4].removesuffix(".png") not in groups:
+                orphans.append((key, item["Size"]))
+
+    failures = 0
+    for key, size in orphans:
+        print(f"  {key} ({size} bytes)", flush=True)
+        if args.apply:
+            try:
+                storage.delete(key)
+            except Exception as exc:  # noqa: BLE001 - report and continue
+                failures += 1
+                print(f"    could not delete: {exc}", flush=True)
+    mode = "deleted" if args.apply else "dry run, nothing deleted"
+    total = sum(size for _, size in orphans)
+    print(f"orphan 3D objects: {len(orphans)}, {total} bytes ({mode})", flush=True)
+    return 1 if failures else 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -618,6 +667,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Trim again even when the model was trimmed before.",
     )
     trim_models.set_defaults(func=_cmd_trim_models)
+
+    prune_models = subparsers.add_parser(
+        "prune-orphan-models",
+        help="List 3D objects in storage that no current model uses (dry run unless --apply)",
+    )
+    prune_models.add_argument(
+        "--apply",
+        action="store_true",
+        help="Delete the listed objects instead of only listing them.",
+    )
+    prune_models.set_defaults(func=_cmd_prune_orphan_models)
 
     return parser
 

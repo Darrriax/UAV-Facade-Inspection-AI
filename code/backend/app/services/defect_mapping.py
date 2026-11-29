@@ -203,7 +203,7 @@ class PreparedGroup:
 
 
 class DefectMappingService:
-    """Build and replace the 3D defect patches for a project's latest model."""
+    """Build and replace the 3D defect patches for a project's model."""
 
     def __init__(
         self,
@@ -219,13 +219,13 @@ class DefectMappingService:
 
     # ------------------------------------------------------------------ public
     def rebuild(self, project_id: uuid.UUID) -> MappingStats:
-        """Recompute every verified defect patch for the project's newest mesh.
+        """Recompute every verified defect patch for the project's mesh.
 
         A successful pass replaces the previous groups atomically. A pass that
         cannot load the mesh raises before touching anything, so a transient
         storage or Draco failure leaves the last good overlay in place.
         """
-        model = self.models.latest_for_project(project_id)
+        model = self.models.get_for_project(project_id)
         if model is None:
             return MappingStats(None, 0, 0, 0, 0)
 
@@ -373,7 +373,7 @@ class DefectMappingService:
         produced before the drawing did, and for a mesh that changed underneath
         groups that did not.
         """
-        model = self.models.latest_for_project(project_id)
+        model = self.models.get_for_project(project_id)
         if model is None:
             return 0
         with TemporaryDirectory(prefix=f"defect-views-{project_id}-") as directory:
