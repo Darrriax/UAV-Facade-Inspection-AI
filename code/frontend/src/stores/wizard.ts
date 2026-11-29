@@ -52,6 +52,7 @@ export interface ProjectDraft {
   location: string
   description: string
   needs3dModel: boolean
+  detectDefects: boolean
 }
 
 export type WizardLoadStatus = 'idle' | 'loading' | 'ready' | 'error'
@@ -69,6 +70,13 @@ export const useWizardStore = defineStore('wizard', () => {
   const coverPhotoSkipped = ref(false)
   /** What step 1's fields held the last time the user was on them. */
   const draft = ref<ProjectDraft | null>(null)
+  /**
+   * True when this flow created its project (step 1's submit), false when the
+   * project was merely opened - e.g. a dashboard card leading to the progress
+   * screen of a project made last week. The wizard's heading says "new
+   * project" only in the first case.
+   */
+  const createdInSession = ref(false)
 
   // --------------------------------------------------------------- getters
   const projectId = computed<string | null>(() => project.value?.id ?? null)
@@ -83,6 +91,8 @@ export const useWizardStore = defineStore('wizard', () => {
    */
   const detectDefects = computed(() => project.value?.detect_defects ?? true)
   const storedFrames = computed(() => upload.value.stored)
+  /** True once at least one frame is stored or analysis is queued: the gate for step 3. */
+  const hasFrames = computed(() => upload.value.stored > 0 || upload.value.taskId !== null)
   /** True once analysis has been queued, so the UI can stop offering to start it. */
   const isQueued = computed(() => upload.value.taskId !== null)
   const isLoading = computed(() => status.value === 'loading')
@@ -95,6 +105,9 @@ export const useWizardStore = defineStore('wizard', () => {
   // --------------------------------------------------------------- actions
   /** Adopt a project as the flow's subject and remember who owns it. */
   function remember(next: Project): Project {
+    // A different project is a different flow: whatever this one created, that
+    // one was only opened.
+    if (project.value?.id !== next.id) createdInSession.value = false
     project.value = next
     ownerId.value = next.user_id
     status.value = 'ready'
@@ -156,6 +169,11 @@ export const useWizardStore = defineStore('wizard', () => {
     upload.value = { ...upload.value, taskId }
   }
 
+  /** Step 1 created the flow's project (as opposed to opening an existing one). */
+  function markCreated(): void {
+    createdInSession.value = true
+  }
+
   function markCoverPhotoSkipped(skipped = true): void {
     coverPhotoSkipped.value = skipped
   }
@@ -179,6 +197,7 @@ export const useWizardStore = defineStore('wizard', () => {
     error.value = null
     upload.value = { stored: 0, taskId: null }
     coverPhotoSkipped.value = false
+    createdInSession.value = false
     // "Start a new one" means a new project, so the old details go with it.
     draft.value = null
   }
@@ -191,12 +210,14 @@ export const useWizardStore = defineStore('wizard', () => {
     upload,
     coverPhotoSkipped,
     draft,
+    createdInSession,
     // getters
     projectId,
     projectName,
     needs3dModel,
     detectDefects,
     storedFrames,
+    hasFrames,
     isQueued,
     isLoading,
     resumableProject,
@@ -206,6 +227,7 @@ export const useWizardStore = defineStore('wizard', () => {
     addStored,
     noteStoredPending,
     markQueued,
+    markCreated,
     markCoverPhotoSkipped,
     saveDraft,
     clear,

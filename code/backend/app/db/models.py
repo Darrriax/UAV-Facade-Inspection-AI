@@ -14,10 +14,12 @@ raw-SQL/psql inserts work without the ORM.
 from __future__ import annotations
 
 import enum
+from typing import Any
 import uuid
 from datetime import datetime
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     CheckConstraint,
     DateTime,
@@ -45,6 +47,7 @@ __all__ = [
     "InspectionImage",
     "Defect",
     "Model3D",
+    "DefectGroup3D",
     "DefectMap3D",
 ]
 
@@ -154,15 +157,19 @@ class User(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # --- profile -----------------------------------------------------------
     first_name: Mapped[str | None] = mapped_column(String(100), nullable=True)
     last_name: Mapped[str | None] = mapped_column(String(100), nullable=True)
-    # ISO 3166-1 alpha-2 code ("UA"), stored upper-case so it can be rendered
-    # as a flag/label by the client. Text rather than a lookup table: the set is
-    # fixed and shipping it as data would only add a join.
-    country: Mapped[str | None] = mapped_column(String(2), nullable=True)
-    age: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # Phone numbers are identifiers, not quantities: keep the leading zeros and
     # the '+', which a numeric type would silently eat. The column is wide
     # enough for E.164 with separators.
     phone_number: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # The drone the inspector flies ("DJI Mavic 3E"), printed in the report. A
+    # free-text label on the profile: it describes their equipment, not a project.
+    uav_type: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    #: When the password last changed. A token issued before this moment is
+    #: refused (`api.deps.get_current_user`), so a password change signs out
+    #: every other session instead of leaving them valid for hours.
+    password_changed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     # Object key inside the images bucket (``users/<user>/avatar/<uuid>.<ext>``),
     # written server-side by the photo upload flow - never an arbitrary client
     # string, since the API turns it into a presigned URL.
@@ -174,14 +181,6 @@ class User(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         passive_deletes=True,
     )
 
-    __table_args__ = (
-        # A profile edit is a place where a typo (age=200) or a broken import
-        # should be rejected by the database too, not only by Pydantic.
-        CheckConstraint(
-            "age IS NULL OR (age >= 0 AND age <= 120)",
-            name="age_range",
-        ),
-    )
 
 
 class Project(UUIDPrimaryKeyMixin, TimestampMixin, Base):
@@ -253,6 +252,15 @@ class Project(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # reconstruction lasts tens of minutes and a client-side animation would
     # claim progress nobody measured.
     model3d_progress: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # When the running reconstruction last showed a sign of life (a progress
+    # write, at least once a minute while NodeODM works). A build whose worker
+    # died never clears `model3d_requested_at`, so without this the 3D page would
+    # show "building" forever and refuse a new build; with it the API treats a
+    # build silent for `MODEL3D_STALE_AFTER_SECONDS` as failed.
+    model3d_heartbeat_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
     user_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("users.id", ondelete="CASCADE"),
         nullable=False,
@@ -299,6 +307,37 @@ class InspectionImage(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         nullable=False,
         index=True,
     )
+    #: Outline of the building facade in normalised [0, 1] coordinates, as a
+    #: ring of {x, y} points. NULL when the frame has not been segmented.
+    facade_polygon: Mapped[list[list[dict[str, float]]] | None] = mapped_column(JSONB, nullable=True)
+    #: The frame's camera as its photo metadata describes it (GPS position,
+    #: absolute altitude, gimbal yaw/pitch/roll, 35 mm focal length, size), read
+    #: once from the file's EXIF/XMP and kept here, so a 3D re-mapping does not
+    #: download every frame (~11 MB each) again only to read a header.
+    #: ``{"missing": true}`` records a frame that was read and has no usable
+    #: metadata; NULL means "not read yet".
+    camera_metadata: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    #: Gimbal pitch read from the file's XMP (DJI scale: -90 down, 0 level);
+    #: NULL when the file has no such tag or it was not read yet.
+    camera_pitch_deg: Mapped[float | None] = mapped_column(Float, nullable=True)
+    #: Why the damage detector did not run on this frame: ``"camera_pitch"`` when
+    #: the camera was tilted beyond FACADE_PITCH_TOLERANCE_DEG. NULL for a frame
+    #: that was analysed. The status stays ``completed`` either way.
+    detection_skipped_reason: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    #: Size of the uploaded file in bytes. With `file_path` it identifies a frame
+    #: that is sent twice (a retried upload chunk), which is then skipped rather
+    #: than stored again. NULL for frames uploaded before the column existed.
+    file_size: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    #: True when this frame's defects were *fabricated* by the synthetic
+    #: fallback (no model weights) rather than detected. Kept per frame so the UI
+    #: can warn that the results are not real, instead of the fact living only
+    #: in a worker log line.
+    is_synthetic: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        server_default=text("false"),
+        nullable=False,
+    )
 
     project: Mapped[Project] = relationship(back_populates="images")
     defects: Mapped[list[Defect]] = relationship(
@@ -328,6 +367,14 @@ class Defect(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         nullable=False,
         index=True,
     )
+    #: The class the model originally predicted, kept for audit when an
+    #: inspector re-classifies the damage (crack <-> spalling). NULL for masks a
+    #: human drew, which have no model prediction. Comparing it with
+    #: `defect_class` is how a report can say how often the model was corrected.
+    predicted_class: Mapped[DefectClass | None] = mapped_column(
+        _pg_enum(DefectClass, "defect_class"),
+        nullable=True,
+    )
     confidence_score: Mapped[float] = mapped_column(Float, nullable=False)
     # One or more closed rings in normalized [0..1] image coordinates, e.g.
     # [[{"x": 0.31, "y": 0.12}, ...], [{"x": 0.51, "y": 0.42}, ...]].
@@ -335,6 +382,12 @@ class Defect(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # into one ring would draw an edge across the gap that is not in the mask.
     # JSONB keeps this schema-flexible without a related table per point.
     mask_polygon: Mapped[list[list[dict[str, float]]] | None] = mapped_column(
+        JSONB, nullable=True
+    )
+    #: The unfiltered YOLO mask, before the facade intersection. Kept beside
+    #: ``mask_polygon`` (the filtered, reviewable mask) for debugging. NULL for
+    #: rows written before facade filtering.
+    raw_mask_polygon: Mapped[list[list[dict[str, float]]] | None] = mapped_column(
         JSONB, nullable=True
     )
     is_verified: Mapped[bool] = mapped_column(
@@ -350,6 +403,13 @@ class Defect(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # every screen counts the same objects. Index 0 is a real object; there is no
     # "unset" value, which is why the column carries no default.
     object_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    #: Free-form note an inspector writes about this damage, empty until they do.
+    #: It belongs to the *object* rather than to one detection row: every row
+    #: sharing ``image_id`` + ``object_index`` carries the same text (the service
+    #: writes them together), so the 2D reviewer, the 3D page and the report all
+    #: read one comment per piece of damage. TEXT with no product-level length
+    #: limit; the API caps the request body instead.
+    comment: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     image: Mapped[InspectionImage] = relationship(back_populates="defects")
     maps_3d: Mapped[list[DefectMap3D]] = relationship(
@@ -384,8 +444,56 @@ class Model3D(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     s3_path: Mapped[str] = mapped_column(String(1024), nullable=False)
 
     project: Mapped[Project] = relationship(back_populates="models_3d")
+    defect_groups: Mapped[list[DefectGroup3D]] = relationship(
+        back_populates="model_3d",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
     defect_maps: Mapped[list[DefectMap3D]] = relationship(
         back_populates="model_3d",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+
+
+class DefectGroup3D(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """One physical defect, localized on a 3D model.
+
+    The 2D detector (and a human drawing a mask) reports the same damage once
+    per frame. This table is the *cross-frame* grouping: a crack marked on six
+    photos is one row here, with the union of the surface triangles those
+    masks project onto. ``source_defect_ids`` keeps the provenance, while
+    ``vertices``/``faces`` are a small self-contained triangle patch in the
+    mesh's local coordinate frame - the viewer can draw it without loading the
+    full mesh again.
+    """
+
+    __tablename__ = "defect_groups_3d"
+
+    model_3d_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("models_3d.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    defect_class: Mapped[DefectClass] = mapped_column(
+        _pg_enum(DefectClass, "defect_class"),
+        nullable=False,
+        index=True,
+    )
+    center_x: Mapped[float] = mapped_column(Float, nullable=False)
+    center_y: Mapped[float] = mapped_column(Float, nullable=False)
+    center_z: Mapped[float] = mapped_column(Float, nullable=False)
+    source_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    #: JSON arrays of [x, y, z] and [i, j, k], in the .glb's local frame.
+    vertices: Mapped[list[list[float]]] = mapped_column(JSONB, nullable=False)
+    faces: Mapped[list[list[int]]] = mapped_column(JSONB, nullable=False)
+    #: IDs of the defect rows (from one or more frames) that produced this
+    #: patch. Strings rather than UUIDs because JSONB has no UUID scalar.
+    source_defect_ids: Mapped[list[str]] = mapped_column(JSONB, nullable=False)
+
+    model_3d: Mapped[Model3D] = relationship(back_populates="defect_groups")
+    defect_maps: Mapped[list[DefectMap3D]] = relationship(
+        back_populates="group",
         cascade="all, delete-orphan",
         passive_deletes=True,
     )
@@ -411,12 +519,20 @@ class DefectMap3D(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         nullable=False,
         index=True,
     )
+    #: The physical defect this localization belongs to. NULL for rows written
+    #: before cross-frame grouping existed; a new mapping pass fills it.
+    group_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("defect_groups_3d.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
     point_x: Mapped[float] = mapped_column(Float, nullable=False)
     point_y: Mapped[float] = mapped_column(Float, nullable=False)
     point_z: Mapped[float] = mapped_column(Float, nullable=False)
 
     defect: Mapped[Defect] = relationship(back_populates="maps_3d")
     model_3d: Mapped[Model3D] = relationship(back_populates="defect_maps")
+    group: Mapped[DefectGroup3D | None] = relationship(back_populates="defect_maps")
 
     __table_args__ = (
         # 3D viewer loads every marker for a model; also serves the reverse

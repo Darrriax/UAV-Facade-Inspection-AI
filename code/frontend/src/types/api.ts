@@ -27,6 +27,11 @@ export interface PaginationQuery {
   limit?: number
 }
 
+export interface DefectListQuery extends PaginationQuery {
+  /** Restrict the listing to one frame, used by the review workspace. */
+  image_id?: string
+}
+
 export type ISODateString = string
 
 /**
@@ -60,9 +65,9 @@ export interface User {
   first_name: string | null
   last_name: string | null
   /** ISO 3166-1 alpha-2, upper-case. */
-  country: string | null
-  age: number | null
   phone_number: string | null
+  /** The drone the inspector flies ("DJI Mavic 3E"), printed in the report. */
+  uav_type: string | null
   /** Object key inside the images bucket; render it through a presigned URL. */
   profile_photo_s3_path: string | null
   created_at: ISODateString
@@ -85,9 +90,10 @@ export interface TokenResponse {
 export interface ProfileUpdatePayload {
   first_name?: string | null
   last_name?: string | null
-  country?: string | null
-  age?: number | null
   phone_number?: string | null
+  uav_type?: string | null
+  /** Required with `password` when changing one's own password. */
+  current_password?: string
   profile_photo_s3_path?: string | null
   password?: string
 }
@@ -109,9 +115,12 @@ export interface UserCreatePayload {
   role?: UserRole
   first_name?: string | null
   last_name?: string | null
-  country?: string | null
-  age?: number | null
   phone_number?: string | null
+}
+
+export interface ProjectListQuery extends PaginationQuery {
+  /** Admin only: restrict the listing to one account's projects. */
+  owner_id?: string
 }
 
 export interface UserListQuery extends PaginationQuery {
@@ -159,6 +168,29 @@ export interface ProjectStats {
    * fetching every detection in the project for one subtitle.
    */
   verified_defects: number
+  /**
+   * Physical defects on the project's 3D model, once one has been mapped:
+   * the cross-frame grouping, where six photos of one crack are one defect.
+   * Null when the project has no 3D grouping, so summaries fall back to the
+   * per-frame object count above.
+   */
+  model3d_defects: number | null
+  /**
+   * Whether the project has a reconstructed mesh. Not implied by
+   * `model3d_defects`, which stays null for a model nothing was mapped onto -
+   * the dashboard's 3D badge needs this to say "ready".
+   */
+  has_model3d: boolean
+  /** Frames whose defects were fabricated (no model weights); above 0 = demo mode. */
+  synthetic_images: number
+  /**
+   * Project-wide object totals per class.
+   *
+   * The workspace loads only one frame's detections, so its class badges read
+   * these totals from the project rollup instead of counting loaded rows.
+   */
+  crack_defects: number
+  spalling_defects: number
 }
 
 export interface Project {
@@ -282,6 +314,8 @@ export interface InspectionImage {
  */
 export interface BulkImageUploadResponse {
   uploaded: number
+  /** Files not stored because the project already holds the same name and size. */
+  skipped_duplicates: number
   images: InspectionImage[]
 }
 
@@ -294,6 +328,15 @@ export interface BulkImageUploadResponse {
  * was queued: the frames are still stored and pending, so the fix is to retry
  * this call, never to re-upload.
  */
+/**
+ * `POST /projects/{id}/retry-failed`: how many failed frames went back to the
+ * queue. `task_id` is null when there was nothing to analyse.
+ */
+export interface RetryFailedResponse {
+  task_id: string | null
+  retried_images: number
+}
+
 export interface ProcessingStartResponse {
   task_id: string
   pending_images: number
@@ -313,10 +356,24 @@ export interface ReviewFrame {
   project_id: string
   file_path: string
   status: ImageStatus
-  /** Signed URL of the frame; null when the row has no stored object key. */
+  /** Signed URL of the original frame; null when the row has no stored object key. */
   image_url: string | null
-  /** Lifetime of `image_url` in seconds from the moment it was signed. */
+  /**
+   * Small signed JPEG for the carousel; null until a legacy frame is
+   * backfilled, in which case the UI falls back to `image_url`.
+   */
+  thumbnail_url: string | null
+  /**
+   * Medium signed JPEG for the review canvas. Using this instead of the
+   * original is what keeps paging through full-resolution UAV frames quick.
+   */
+  preview_url: string | null
+  /** Lifetime of the signed URLs in seconds from the moment they were signed. */
   image_url_expires_in: number
+  /** Defects (objects, not detection rows) on the frame. */
+  object_count: number
+  /** Of those, the ones a reviewer has not confirmed yet. */
+  unverified_count: number
 }
 
 /**
@@ -331,6 +388,8 @@ export interface ProjectImageStats {
   processing: number
   completed: number
   failed: number
+  /** Frames whose defects were fabricated (no model weights); above 0 = demo mode. */
+  synthetic: number
 }
 
 // -------------------------------------------------------------------- defects
@@ -369,6 +428,11 @@ export interface Defect {
   id: string
   image_id: string
   defect_class: DefectClass
+  /**
+   * What the model originally predicted. Differs from `defect_class` once an
+   * inspector re-classified the damage; null for a mask a human drew.
+   */
+  predicted_class: DefectClass | null
   confidence_score: number
   /**
    * Mask outlines drawn over the photo: one entry per connected part of the
@@ -387,6 +451,20 @@ export interface Defect {
    * cards and the progress counters showing the same number of defects.
    */
   object_index: number
+  /** Signed URL of the frame's review preview, where the endpoint provides it. */
+  preview_url?: string | null
+  /** Photos the physical defect is on, on the current 3D model; null when not on it. */
+  group_photo_count?: number | null
+  /** Every mask of the physical defect (only on the 3D page's best photo). */
+  group_defect_ids?: string[] | null
+  /**
+   * The inspector's note about this damage, null until somebody writes one.
+   *
+   * Shared by every detection of the same object (`image_id` + `object_index`),
+   * because it describes the damage rather than one fragment of it - so the 2D
+   * reviewer, the 3D page and the report all read one comment.
+   */
+  comment: string | null
   created_at: ISODateString
   updated_at: ISODateString
   /** Original filename of the frame, shown as the card caption. */
@@ -428,14 +506,135 @@ export interface ProjectModel3D {
   url_expires_in: number
 }
 
-/** A defect localized on a mesh; one defect may map to several points. */
-export interface DefectMap3D {
+/**
+ * One physical defect projected onto the mesh.
+ *
+ * `vertices` and `faces` are a self-contained triangle patch in the same
+ * local frame as the project's `.glb`; several source masks from different
+ * frames can make one group. The source ids are the provenance, not a separate
+ * row per photo in the viewer.
+ */
+export interface DefectGroup3D {
   id: string
+  defect_class: DefectClass
+  source_count: number
+  source_defect_ids: string[]
+  center_x: number
+  center_y: number
+  center_z: number
+  /** `[x, y, z]` triples in the GLB's local frame. */
+  vertices: [number, number, number][]
+  /** `[i, j, k]` triples indexing into `vertices`. */
+  faces: [number, number, number][]
+  /** The inspector's note about this damage, for the defect list; null if none. */
+  comment: string | null
+}
+
+/**
+ * `GET /projects/{id}/report` - the inspection document, one entry per damage.
+ *
+ * Built from the same 3D grouping the reconstruction page draws, so the report's
+ * "photo of this defect" is the frame a click on the 3D mask opens - the source
+ * mask covering the largest share of its picture.
+ */
+/** One physical defect as the report prints it. */
+export interface ReportDefect {
+  /**
+   * The row a comment is written to (`PATCH /projects/{id}/defects/{id}`) - not
+   * the group id: the review screens already know how to edit a defect, and a
+   * second write path for one column would be one too many.
+   */
   defect_id: string
+  group_id: string
+  defect_class: DefectClass
+  /** Every distinct note the defect's photos carry, one per line; null if none. */
+  comment: string | null
+  /** Every mask of this physical defect: a comment edit writes to all of them. */
+  source_defect_ids: string[]
+  /** Every source mask was drawn by the inspector: there is no model confidence. */
+  hand_drawn: boolean
+  /** Highest model confidence among the masks the model found; null if all hand-drawn. */
+  confidence_score: number | null
+  /** How many frames this physical defect was found on. */
+  source_count: number
+  image_file_path: string
+  /** Signed URL of the frame; null when the row has no stored object key. */
+  image_url: string | null
+  /** Signed URL of the 1920 px copy the page shows; null when none was made. */
+  preview_url: string | null
+  mask_polygon: MaskRing[] | null
+  /** Centre of the patch, in the same local frame as the project's `.glb`. */
+  center_x: number
+  center_y: number
+  center_z: number
+  /** Unit normal of the patch (sign not oriented), or null without faces. */
+  normal: [number, number, number] | null
+}
+
+export interface ProjectReport {
+  project: Project
+  /** Null while the project has no 3D model: the report is then empty. */
+  model_3d_id: string | null
+  /**
+   * Signed URL of the reconstruction, so the report can show the building with a
+   * point on each defect. Empty when no mesh is stored.
+   */
+  model_url: string
+  model_url_expires_in: number
+  generated_at: ISODateString
+  /** The project owner's name, or null when the profile has none. */
+  inspector_name: string | null
+  /** The drone, from the owner's profile; null when not filled in. */
+  uav_type: string | null
+  /** Day of the flight from the frames' EXIF (YYYY-MM-DD); null if unknown. */
+  flight_date: string | null
+  defects: ReportDefect[]
+  total_defects: number
+  crack_defects: number
+  spalling_defects: number
+}
+
+/** `GET /projects/{id}/model3d/defects` - patches grouped by physical defect. */
+export interface ProjectDefectGroups3D {
   model_3d_id: string
-  point_x: number
-  point_y: number
-  point_z: number
-  created_at: ISODateString
-  updated_at: ISODateString
+  groups: DefectGroup3D[]
+  /** Number of source 2D defect rows represented by `groups`. */
+  mapped_defects: number
+}
+
+// ---------------------------------------------------------- defect batches
+/** Fields an `update` operation may change on one detection row. */
+export interface DefectUpdateFields {
+  is_verified?: boolean
+  mask_polygon?: MaskRing[]
+  comment?: string | null
+  defect_class?: DefectClass
+}
+
+/** A row as `restore` re-creates it (undo of a delete). */
+export interface DefectRestorePayload {
+  image_id: string
+  defect_class: DefectClass
+  predicted_class: DefectClass | null
+  confidence_score: number
+  mask_polygon: MaskRing[]
+  is_verified: boolean
+  object_index: number
+  comment: string | null
+  /** Rejoin an object that still exists on the frame (undo of an erase). */
+  join_object?: boolean
+}
+
+/** One operation of `POST /projects/{id}/defects/batch`. */
+export type DefectBatchOperation =
+  | ({ op: 'update'; id: string } & DefectUpdateFields)
+  | { op: 'delete'; id: string }
+  | ({ op: 'restore' } & DefectRestorePayload)
+  | { op: 'create'; image_id: string; defect_class: DefectClass; mask_polygon: MaskRing[] }
+
+export interface DefectBatchResponse {
+  /** Rows updated or created, in the order of their operations. */
+  defects: Defect[]
+  /** Ids the batch deleted. */
+  deleted: string[]
 }

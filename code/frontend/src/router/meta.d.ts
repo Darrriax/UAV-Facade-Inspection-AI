@@ -23,8 +23,12 @@ declare module 'vue-router' {
     role?: UserRole | UserRole[]
     /** Only for signed-out visitors: an authenticated user is redirected home. */
     guestOnly?: boolean
-    /** Document title, suffixed with the app name by the afterEach hook. */
-    title?: string
+    /**
+     * Message key (`pageTitles.*`) of the document title, suffixed with the
+     * translated app name by the guards. A key rather than literal text, so the
+     * browser tab follows the language switcher like the rest of the screen.
+     */
+    titleKey?: string
     /**
      * Opt out of the shell's centred, padded column and its footer.
      *

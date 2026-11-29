@@ -7,5 +7,7 @@ docs-additional/system_architecture_context.md
 .env.local
 .env.*.local
 .freebuff
+# Agent context file for this workspace; local only, not part of the shared repo.
+/CLAUDE.md
 # UAV datasets and other large local inputs are not versioned.
-/images/
+/partOfBuildingUAVPhotos/

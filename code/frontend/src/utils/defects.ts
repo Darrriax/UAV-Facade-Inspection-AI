@@ -17,7 +17,14 @@
  */
 
 import { DEFECT_CLASSES, IMAGE_STATUSES } from '@/types/api'
-import type { Defect, DefectClass, ImageStatus, MaskRing, ReviewFrame } from '@/types/api'
+import type {
+  Defect,
+  DefectClass,
+  ImageStatus,
+  MaskRing,
+  ProjectStats,
+  ReviewFrame,
+} from '@/types/api'
 
 export interface DefectClassStyle {
   /** Catalogue key for the class name - a translated screen calls `t()` on it. */
@@ -42,15 +49,32 @@ export const DEFECT_CLASS_STYLES: Record<DefectClass, DefectClassStyle> = {
     label: 'Crack',
     badge: 'bg-amber-50 text-amber-700 ring-amber-200',
     stroke: '#f59e0b',
-    fill: 'rgba(245, 158, 11, 0.28)',
+    fill: 'rgba(245, 158, 11, 1)',
   },
   spalling: {
     labelKey: 'defectClass.spalling',
     label: 'Spalling',
     badge: 'bg-violet-50 text-violet-700 ring-violet-200',
     stroke: '#8b5cf6',
-    fill: 'rgba(139, 92, 246, 0.28)',
+    fill: 'rgba(139, 92, 246, 1)',
   },
+}
+
+/**
+ * The defect number a project summary prints, or `null` while it is unknown.
+ *
+ * A 3D project is counted by its cross-frame grouping: six photos of one crack
+ * are one defect. That grouping is what the reconstruction produces, so until
+ * the model has been built and mapped there is no 3D number at all - and the
+ * per-frame objects would count the same damage once per photo, which is the
+ * one number a 3D project must not print. `null` therefore means "not counted
+ * yet", and callers print it as a dash rather than as zero.
+ *
+ * A project without a reconstruction has no grouping to wait for and keeps
+ * counting the objects the reviewer works through.
+ */
+export function projectDefectCount(stats: ProjectStats, needs3dModel: boolean): number | null {
+  return needs3dModel ? stats.model3d_defects : stats.total_defects
 }
 
 export function defectClassStyle(defectClass: DefectClass): DefectClassStyle {
@@ -176,6 +200,18 @@ export function objectVerified(object: MaskObject): boolean {
 }
 
 /**
+ * The inspector's note about an object, or `''` while none was written.
+ *
+ * The server stores a comment on every detection of an object (it describes the
+ * damage, not the fragment), so reading the first one that has text is the same
+ * answer as reading them all - and it still works for rows written before the
+ * column existed.
+ */
+export function objectComment(object: MaskObject): string {
+  return object.members.find((member) => member.comment)?.comment ?? ''
+}
+
+/**
  * Every detection found on one frame.
  *
  * The 2D inspector navigates *frames*, not defects: a facade panel usually has
@@ -183,13 +219,27 @@ export function objectVerified(object: MaskObject): boolean {
  * photo over and over. Grouping is derived from the defect list, so it needs no
  * extra request.
  */
+/** What the review canvas shows: the plain photo or the damage masks. */
+export type ViewMode = 'photo' | 'defects'
+
+/** Which frames the workspace carousel walks: all, with damage, or with damage to review. */
+export type FrameFilter = 'all' | 'defects' | 'unverified'
+
 export interface FrameGroup {
   imageId: string
   imageUrl: string | null
+  /** Small carousel image; falls back to `imageUrl` when no derivative exists. */
+  thumbnailUrl: string | null
+  /** Canvas image; falls back to `imageUrl` when no derivative exists. */
+  previewUrl: string | null
   filePath: string
   /** Pipeline status of the frame, shown as a chip while it is still moving. */
   status: ImageStatus
   defects: Defect[]
+  /** Objects on the frame (from the server, kept current for the frame on screen). */
+  objectCount: number
+  /** Of those, the ones not confirmed yet. */
+  unverifiedCount: number
 }
 
 /**
@@ -218,9 +268,13 @@ export function groupByFrame(
     const group: FrameGroup = {
       imageId: frame.id,
       imageUrl: frame.image_url,
+      thumbnailUrl: frame.thumbnail_url ?? frame.image_url,
+      previewUrl: frame.preview_url ?? frame.image_url,
       filePath: frame.file_path,
       status: frame.status,
       defects: [],
+      objectCount: frame.object_count ?? 0,
+      unverifiedCount: frame.unverified_count ?? 0,
     }
     byImage.set(frame.id, group)
     groups.push(group)
@@ -235,9 +289,13 @@ export function groupByFrame(
     const orphan: FrameGroup = {
       imageId: defect.image_id,
       imageUrl: defect.image_url,
+      thumbnailUrl: defect.image_url,
+      previewUrl: defect.image_url,
       filePath: defect.image_file_path,
       status: IMAGE_STATUSES.COMPLETED,
       defects: [defect],
+      objectCount: 1,
+      unverifiedCount: defect.is_verified ? 0 : 1,
     }
     byImage.set(defect.image_id, orphan)
     groups.push(orphan)

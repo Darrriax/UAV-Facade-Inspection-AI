@@ -22,57 +22,65 @@
  * list, however carefully the panels are written.
  */
 
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router'
 
+import { getMyProfilePhotoUrl } from '@/api/users'
 import AppIcon from '@/components/AppIcon.vue'
+import LanguageSwitcher from '@/components/LanguageSwitcher.vue'
 import type { IconName } from '@/components/icons'
-import { SUPPORTED_LOCALES, setLocale } from '@/i18n'
 import { ROUTE_NAMES, type RouteName } from '@/router/routes/names'
 import { useAuthStore } from '@/stores/auth'
 
 const auth = useAuthStore()
 const route = useRoute()
 const router = useRouter()
-const { t, locale } = useI18n()
+const { t } = useI18n()
 const mobileMenuOpen = ref(false)
 const fullBleed = computed(() => route.meta.fullBleed === true)
 
 /**
- * The active language, as the code the button shows.
+ * The signed URL of the account's avatar, or null while there is none.
  *
- * The button displays *where the reader is* - "UA" while the interface is
- * Ukrainian - so the thing it labels is the state it describes. The language it
- * moves to is in the tooltip and the accessible name, which is where a target
- * belongs on a one-press cycle.
+ * The API stores an object key, not a URL, so the header asks for a short-lived
+ * URL whenever the key or the profile's `updated_at` changes. `updated_at`
+ * matters because a re-upload keeps the same `users/<id>/avatar<ext>` key when
+ * the file extension does not change; without it the header would keep showing
+ * the previous image until a reload.
  */
-const currentLocale = computed(
-  () => SUPPORTED_LOCALES.find((option) => option.code === locale.value) ?? SUPPORTED_LOCALES[0],
-)
+const headerAvatarUrl = ref<string | null>(null)
+let headerAvatarRequest = 0
 
-/**
- * The language one press moves to. Cycled by index, so a third language would
- * need no change here.
- */
-const nextLocale = computed(() => {
-  const index = SUPPORTED_LOCALES.findIndex((option) => option.code === locale.value)
-  return SUPPORTED_LOCALES[(index + 1) % SUPPORTED_LOCALES.length]
-})
-
-const switchLabel = computed(() =>
-  nextLocale.value === undefined
-    ? t('language.label')
-    : t('language.switchTo', { language: nextLocale.value.label }),
-)
-
-function switchLanguage(): void {
-  if (nextLocale.value !== undefined) setLocale(nextLocale.value.code)
+async function loadHeaderAvatar(): Promise<void> {
+  const request = ++headerAvatarRequest
+  if (!auth.user?.profile_photo_s3_path) {
+    headerAvatarUrl.value = null
+    return
+  }
+  try {
+    const url = (await getMyProfilePhotoUrl()).url
+    // A slower response from an older profile must not overwrite a newer one.
+    if (request === headerAvatarRequest) headerAvatarUrl.value = url
+  } catch {
+    // An unreachable photo must not break the shell: initials are the fallback.
+    if (request === headerAvatarRequest) headerAvatarUrl.value = null
+  }
 }
 
+watch(
+  () => [auth.user?.profile_photo_s3_path, auth.user?.updated_at] as const,
+  () => {
+    void loadHeaderAvatar()
+  },
+  { immediate: true },
+)
+
+// Creating a project belongs to the dashboard, where it sits next to the
+// project grid (or inside the empty state). Keeping it in the shell as well
+// gave a brand-new account three identical buttons on one screen.
 const navItems: readonly { name: RouteName; labelKey: string; icon: IconName }[] = [
   { name: ROUTE_NAMES.dashboard, labelKey: 'nav.dashboard', icon: 'grid' },
-  { name: ROUTE_NAMES.projectNew, labelKey: 'nav.newProject', icon: 'plus' },
 ]
 
 function signOut(): void {
@@ -118,42 +126,41 @@ function signOut(): void {
 
         <div class="ml-auto flex items-center gap-2">
           <!--
-            The compact language switch: a rectangle carrying the active
-            language's own code, as a two-letter control the header has room for
-            beside the account block.
+            The same two-option language switch as the sign-in screen: both
+            languages named in their own words, the active one highlighted, so
+            nobody has to guess whether a one-press cycle shows where they are
+            or where they will go.
 
             Visible at every width - unlike the account block and Logout below,
             which the small-screen menu carries instead - because a reader who
             cannot read the interface has to be able to reach it without signing
             out first.
           -->
-          <button
-            type="button"
-            class="inline-flex h-9 min-w-11 shrink-0 items-center justify-center rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-semibold tracking-wide text-slate-700 transition hover:bg-slate-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
-            :aria-label="switchLabel"
-            :title="switchLabel"
-            @click="switchLanguage"
-          >
-            {{ currentLocale.shortLabel }}
-          </button>
+          <LanguageSwitcher />
 
           <RouterLink
             :to="{ name: ROUTE_NAMES.profile }"
             class="hidden items-center gap-2.5 rounded-lg px-2 py-1.5 transition hover:bg-slate-100 sm:flex"
           >
             <!--
-              Placeholder avatar: `profile_photo_s3_path` is an object key, and
-              the API has no presigned-URL endpoint yet, so the bytes are not
-              reachable from the browser. Initials until that endpoint lands.
+              The account's own photo, signed per profile change; initials stay
+              the fallback while the URL is missing or unreachable.
             -->
+            <img
+              v-if="headerAvatarUrl"
+              :src="headerAvatarUrl"
+              :alt="t('profile.avatar.alt')"
+              class="h-8 w-8 rounded-full object-cover ring-1 ring-slate-300 ring-inset"
+            />
             <span
+              v-else
               class="inline-flex h-8 w-8 items-center justify-center rounded-full bg-slate-200 text-xs font-semibold text-slate-700 ring-1 ring-slate-300 ring-inset"
             >
               {{ auth.initials || '?' }}
             </span>
             <span class="hidden text-left leading-tight lg:block">
               <span class="block text-sm font-medium text-slate-900">{{ auth.fullName }}</span>
-              <span class="block text-xs text-slate-500 capitalize">{{ auth.role ?? '—' }}</span>
+              <span class="block text-xs text-slate-500">{{ auth.role ? t(`roles.${auth.role}`) : '—' }}</span>
             </span>
           </RouterLink>
 

@@ -20,7 +20,7 @@ export const publicRoutes: RouteRecordRaw[] = [
       // Signed-in users are bounced to their landing screen instead of being
       // shown a login form they do not need.
       guestOnly: true,
-      title: 'Sign in',
+      titleKey: 'pageTitles.login',
     },
   },
   {
@@ -31,14 +31,14 @@ export const publicRoutes: RouteRecordRaw[] = [
       // Reachable while signed out on purpose: the page explains that the
       // account lacks a role, and it is where a guard lands a signed-in user
       // whose role does not match the target route.
-      title: 'Access denied',
+      titleKey: 'pageTitles.forbidden',
     },
   },
   {
     path: '/not-found',
     name: ROUTE_NAMES.notFound,
     component: placeholder('NotFoundView'),
-    meta: { title: 'Page not found' },
+    meta: { titleKey: 'pageTitles.notFound' },
   },
   {
     // Kept as a redirect rather than rendering the 404 view directly, so the

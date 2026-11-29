@@ -11,11 +11,19 @@ from __future__ import annotations
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Query, status
+from fastapi import APIRouter, File, Query, UploadFile, status
 
-from app.api.deps import AdminUser, CurrentUser, PaginationDep, UserServiceDep
+from app.api.deps import (
+    AdminUser,
+    CurrentUser,
+    PaginationDep,
+    UserPhotoServiceDep,
+    UserServiceDep,
+)
+from app.api.v1._project_common import validated_uploads
+from app.core.config import settings
 from app.db.models import UserRole
-from app.schemas.common import Page
+from app.schemas.common import Page, PresignedUrlRead
 from app.schemas.user import UserCreate, UserProfileUpdate, UserRead, UserUpdate
 
 router = APIRouter(prefix="/users", tags=["users"])
@@ -87,7 +95,8 @@ def read_current_user(current_user: CurrentUser) -> UserRead:
     response_model=UserRead,
     summary="Update my profile",
     description=(
-        "Self-service profile edit: names, country, age, phone, password and the "
+        "Self-service profile edit: names, phone, UAV type, password (with "
+        "`current_password`; it ends every other session) and the "
         "profile-photo object key. Email, role and activation state are "
         "account-level attributes and are rejected here (422), not ignored."
     ),
@@ -98,6 +107,71 @@ def update_current_user(
     service: UserServiceDep,
 ) -> UserRead:
     return service.update(current_user, current_user.id, payload)
+
+
+@router.post(
+    "/me/photo",
+    response_model=UserRead,
+    status_code=status.HTTP_201_CREATED,
+    summary="Upload my profile photo",
+    description=(
+        "Stores the caller's avatar and points their account at the new object. "
+        "The key is derived server-side (``users/<id>/avatar<ext>``) and a "
+        "re-upload replaces the previous file.\n\n"
+        "The response is the updated account row; render the bytes with "
+        "`GET /users/me/photo`, which signs a short-lived URL."
+    ),
+    responses={
+        413: {"description": "The image is larger than AVATAR_MAX_FILE_BYTES (5 MiB)"},
+        415: {"description": "Unsupported image type"},
+    },
+)
+def upload_my_profile_photo(
+    current_user: CurrentUser,
+    service: UserPhotoServiceDep,
+    file: Annotated[
+        UploadFile,
+        File(description="Profile photo (JPEG, PNG, TIFF or WebP)."),
+    ],
+) -> UserRead:
+    # Same type checks as any other image upload, with the avatar's own, smaller
+    # size budget.
+    upload = validated_uploads([file], max_bytes=settings.AVATAR_MAX_FILE_BYTES)[0]
+    return service.set_profile_photo(current_user, upload)
+
+
+@router.delete(
+    "/me/photo",
+    response_model=UserRead,
+    summary="Delete my profile photo",
+    description=(
+        "Removes the caller's avatar from object storage and clears the "
+        "account's photo reference. Returns the updated account row. "
+        "Idempotent: an account with no photo is returned unchanged."
+    ),
+)
+def delete_my_profile_photo(
+    current_user: CurrentUser,
+    service: UserPhotoServiceDep,
+) -> UserRead:
+    return service.delete_profile_photo(current_user)
+
+
+@router.get(
+    "/me/photo",
+    response_model=PresignedUrlRead,
+    summary="Signed URL for my profile photo",
+    description=(
+        "Returns a short-lived URL for the caller's avatar. A 404 means no photo "
+        "has been uploaded yet - the UI falls back to the account's initials."
+    ),
+    responses={404: {"description": "The caller has no profile photo"}},
+)
+def get_my_profile_photo(
+    current_user: CurrentUser,
+    service: UserPhotoServiceDep,
+) -> PresignedUrlRead:
+    return service.profile_photo_url(current_user)
 
 
 @router.get(

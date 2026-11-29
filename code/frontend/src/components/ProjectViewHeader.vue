@@ -21,13 +21,14 @@ import { RouterLink } from 'vue-router'
 import AppIcon from '@/components/AppIcon.vue'
 import { ROUTE_NAMES } from '@/router/routes/names'
 import type { Project } from '@/types/api'
+import { projectDefectCount } from '@/utils/defects'
 import { projectStatusStyle } from '@/utils/projectStatus'
 
 const props = defineProps<{
   /** `null` while the page is still loading: the header renders its skeleton. */
   project: Project | null
-  /** Which half of the switch this screen is; the other half is a link. */
-  view: 'defects' | 'model'
+  /** Which view of the project this screen is; the other two are links. */
+  view: 'defects' | 'model' | 'report'
   /**
    * Totals to print, when the caller counts them from rows it has loaded. The
    * workspace does, because confirming a defect changes the number before the
@@ -45,14 +46,21 @@ const statusStyle = computed(() =>
   props.project ? projectStatusStyle(props.project.status) : null,
 )
 
-const totals = computed(
-  () =>
-    props.counts ?? {
-      frames: props.project?.stats.total_images ?? 0,
-      total: props.project?.stats.total_defects ?? 0,
-      verified: props.project?.stats.verified_defects ?? 0,
-    },
-)
+const totals = computed<
+  { frames: number; total: number | null; verified: number | null }
+>(() => {
+  if (props.counts) return props.counts
+  const project = props.project
+  return {
+    frames: project?.stats.total_images ?? 0,
+    // The 3D page has no rows of its own, so it prints the project's physical
+    // defect count - which does not exist until the model is mapped. Both
+    // numbers wait for it together: the confirmed count of a reconstruction is
+    // the same grouping.
+    total: project ? projectDefectCount(project.stats, project.needs_3d_model) : null,
+    verified: project ? (project.needs_3d_model ? project.stats.model3d_defects : project.stats.verified_defects) : null,
+  }
+})
 </script>
 
 <template>
@@ -69,7 +77,7 @@ const totals = computed(
 
     <div class="min-w-0">
       <h1 class="truncate text-lg font-semibold tracking-tight text-slate-900">
-        {{ project?.name ?? t('inspector.workspace.untitled') }}
+        {{ project?.name ?? t('inspector.projectView.untitled') }}
       </h1>
       <p v-if="project?.location" class="flex items-center gap-1.5 text-xs text-slate-500">
         <AppIcon name="mapPin" class="h-3.5 w-3.5 text-slate-400" />
@@ -131,6 +139,24 @@ const totals = computed(
         <AppIcon name="cube" class="h-3.5 w-3.5" />
         {{ t('inspector.workspace.view.model3d') }}
       </RouterLink>
+
+      <!-- The third view: the printable document the review produces. -->
+      <span
+        v-if="view === 'report'"
+        class="inline-flex items-center gap-1.5 rounded-md bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-900 shadow-sm"
+        aria-current="page"
+      >
+        <AppIcon name="report" class="h-3.5 w-3.5" />
+        {{ t('inspector.report.tab') }}
+      </span>
+      <RouterLink
+        v-else
+        :to="{ name: ROUTE_NAMES.projectReport, params: { projectId } }"
+        class="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium text-slate-600 transition hover:bg-white hover:text-slate-900"
+      >
+        <AppIcon name="report" class="h-3.5 w-3.5" />
+        {{ t('inspector.report.tab') }}
+      </RouterLink>
     </div>
 
     <div class="ml-auto flex items-center gap-3">
@@ -142,9 +168,26 @@ const totals = computed(
       -->
       <p class="text-xs text-slate-500">
         {{ t('inspector.counts.frames', totals.frames) }} ·
-        {{ t('inspector.counts.defects', totals.total) }} ·
-        {{ t('inspector.counts.confirmed', totals.verified) }}
+        <span :title="totals.total === null ? t('inspector.counts.pending') : undefined">
+          {{ totals.total === null ? '—' : t('inspector.counts.defects', totals.total) }}
+        </span>
+        ·
+        {{ totals.verified === null ? '—' : t('inspector.counts.confirmed', totals.verified) }}
       </p>
     </div>
+
+    <!--
+      Demo mode, on every project view (2D, 3D, report): defects fabricated by
+      the synthetic fallback because the model weights were not loaded.
+      `basis-full` puts it on its own row under the header's controls.
+    -->
+    <p
+      v-if="(project?.stats.synthetic_images ?? 0) > 0"
+      role="alert"
+      class="flex basis-full items-start gap-2 rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-sm font-medium text-red-800"
+    >
+      <AppIcon name="alert" class="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
+      {{ t('inspector.workspace.demoMode', project?.stats.synthetic_images ?? 0) }}
+    </p>
   </header>
 </template>

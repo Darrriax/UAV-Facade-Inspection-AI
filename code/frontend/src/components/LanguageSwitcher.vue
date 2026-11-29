@@ -11,6 +11,10 @@
  * The switch itself is silent for the rest of the app: writing the locale on
  * the i18n instance is what re-renders every translated string, and `lang` on
  * `<html>` is updated by `setLocale`.
+ *
+ * Also used in the signed-in headers, so the padding tightens below `sm`: at
+ * phone width the Admin header carries the brand, its badge, this switch and
+ * the menu button on one row, and the roomier padding overflowed it.
  */
 
 import { useI18n } from 'vue-i18n'
@@ -34,7 +38,7 @@ const { t, locale } = useI18n()
       type="button"
       :lang="option.code"
       :aria-pressed="locale === option.code"
-      class="rounded-full px-3 py-1 text-xs font-medium transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
+      class="rounded-full px-2 py-1 text-xs font-medium transition sm:px-3 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
       :class="
         locale === option.code
           ? 'bg-white text-slate-900 shadow-sm'

@@ -21,9 +21,16 @@
  * clears that flag and queues the frames the stopped run handed back. Nothing is
  * lost either way - the frames already analysed keep their results.
  *
- * While the project is stopped, polling is switched off on purpose: the state
- * now changes only when the user acts, so a timer that refreshes every 4 s would
- * be a request every 4 s that can never have news.
+ * After a stop, polling continues only until the worker has handed its claimed
+ * frames back (nothing left in `processing`), and then switches off: from there
+ * the state changes only when the user acts. Stopping the timer at the click
+ * itself froze the counters mid-batch - "9 analysing, 0%" for a project whose
+ * worker had already finished four frames and released the other five.
+ *
+ * For a 3D project the screen also follows the reconstruction, which the worker
+ * starts after the last frame: the project row is re-read on each tick and its
+ * build state (`model3d_*`, `stats.has_model3d`) is shown as its own line, so
+ * "analysis finished" is never mistaken for "everything finished".
  */
 
 import { computed, onMounted, onUnmounted, ref } from 'vue'
@@ -31,8 +38,14 @@ import { useI18n } from 'vue-i18n'
 import { RouterLink, useRoute } from 'vue-router'
 
 import AppIcon from '@/components/AppIcon.vue'
-import { describeApiError } from '@/api/client'
-import { getProjectImageStats, startProjectProcessing, stopProjectProcessing } from '@/api/projects'
+import { ApiError, describeApiError } from '@/api/client'
+import {
+  getProject,
+  getProjectImageStats,
+  retryFailedFrames,
+  startProjectProcessing,
+  stopProjectProcessing,
+} from '@/api/projects'
 import { ROUTE_NAMES } from '@/router/routes/names'
 import { useToasts } from '@/composables/useToasts'
 import { useWizardStore } from '@/stores/wizard'
@@ -43,6 +56,13 @@ import { formatTime } from '@/utils/format'
 const POLL_MS = 4_000
 /** Roughly 32 s of no change before the "is the worker running?" hint appears. */
 const UNCHANGED_POLLS_BEFORE_HINT = 8
+/**
+ * Ticks to wait, after the frames are done, for a 3D build to show up. The
+ * worker queues it right after the last frame, so it normally appears within a
+ * tick or two; one that never does (NodeODM disabled, too few frames) must not
+ * keep this screen polling forever.
+ */
+const MODEL3D_START_GRACE_POLLS = 15
 
 /**
  * The four frame states, as catalogue keys rather than copy.
@@ -84,7 +104,7 @@ const stats = ref<ProjectImageStats | null>(null)
 const lastUpdated = ref<Date | null>(null)
 const pollError = ref<string | null>(null)
 /** Which pipeline button has a request in flight, so both can be disabled. */
-const busyAction = ref<'stop' | 'resume' | null>(null)
+const busyAction = ref<'stop' | 'resume' | 'retry' | null>(null)
 
 /**
  * The interval handle, as a ref.
@@ -99,6 +119,8 @@ let controller: AbortController | null = null
 let inFlight = false
 let unchangedPolls = 0
 let previousSignature = ''
+/** Ticks spent waiting for a 3D build to appear after the frames settled. */
+const model3dWaitPolls = ref(0)
 /** True while the last poll attempt failed, so an outage is reported once. */
 let reportedFailure = false
 
@@ -118,6 +140,44 @@ const isSettled = computed(
 )
 const hasFailures = computed(() => (stats.value?.failed ?? 0) > 0)
 const isPolling = computed(() => timer.value !== null)
+
+/**
+ * Where the 3D reconstruction is, for a project that asked for one.
+ *
+ * Read in the order the states override each other: a running build, then the
+ * last build's error, then an existing mesh. "waiting" is the short gap between
+ * the last analysed frame and the worker starting the build; "notStarted" is
+ * that gap lasting too long to keep polling for.
+ */
+const model3dState = computed<
+  'waiting' | 'building' | 'ready' | 'failed' | 'notStarted' | null
+>(() => {
+  const project = wizard.project
+  if (project === null || !project.needs_3d_model) return null
+  if (project.model3d_requested_at !== null) return 'building'
+  if (project.model3d_error !== null) return 'failed'
+  if (project.stats.has_model3d) return 'ready'
+  if (!isSettled.value || isPaused.value) return null
+  return model3dWaitPolls.value >= MODEL3D_START_GRACE_POLLS ? 'notStarted' : 'waiting'
+})
+
+const model3dLabel = computed(() => {
+  const state = model3dState.value
+  if (state === null) return ''
+  const progress = wizard.project?.model3d_progress
+  if (state === 'building' && progress != null) {
+    return t('inspector.wizard.step3.model3d.buildingPercent', { percent: progress })
+  }
+  return t(`inspector.wizard.step3.model3d.${state}`)
+})
+
+/** Nothing left to wait for: the frames are done and so is any 3D build. */
+const isDone = computed(
+  () => isSettled.value && model3dState.value !== 'building' && model3dState.value !== 'waiting',
+)
+
+/** Frames whose defects were fabricated: the results on this project are not real. */
+const syntheticFrames = computed(() => stats.value?.synthetic ?? 0)
 
 /**
  * The user has stopped this project.
@@ -185,6 +245,8 @@ async function refresh(): Promise<void> {
 
   try {
     const counts = await getProjectImageStats(id, controller.signal)
+    // A 3D project's build state lives on the project row, not in the counters.
+    if (wizard.needs3dModel) wizard.remember(await getProject(id, controller.signal))
 
     const signature = JSON.stringify(counts)
     unchangedPolls = signature === previousSignature ? unchangedPolls + 1 : 0
@@ -195,7 +257,8 @@ async function refresh(): Promise<void> {
     pollError.value = null
 
     reportedFailure = false
-    if (isSettled.value) stopPolling()
+    if (model3dState.value === 'waiting') model3dWaitPolls.value += 1
+    if (isDone.value || (isPaused.value && counts.processing === 0)) stopPolling()
   } catch (cause) {
     if (cause instanceof DOMException && cause.name === 'AbortError') return
     pollError.value = describeApiError(cause)
@@ -222,13 +285,16 @@ async function refresh(): Promise<void> {
  */
 async function refreshNow(): Promise<void> {
   await refresh()
-  if (!isSettled.value) startPolling()
+  if (!isDone.value) startPolling()
 }
 
 function startPolling(): void {
-  // A stopped project has nothing to report until it is resumed, so the timer
-  // stays off; `refreshNow` is what wakes the screen up again.
-  if (timer.value !== null || isPaused.value) return
+  // A stopped project whose worker has released its frames has nothing to
+  // report until it is resumed, so the timer stays off; `refreshNow` is what
+  // wakes the screen up again. While frames are still `processing` after a
+  // stop, it keeps running so the counters settle on the real numbers.
+  if (timer.value !== null) return
+  if (isPaused.value && (stats.value?.processing ?? 0) === 0) return
   timer.value = window.setInterval(() => void refresh(), POLL_MS)
 }
 
@@ -242,7 +308,7 @@ function stopPolling(): void {
 function onVisibilityChange(): void {
   if (document.visibilityState === 'hidden') {
     stopPolling()
-  } else if (!isSettled.value) {
+  } else if (!isDone.value) {
     void refreshNow()
   }
 }
@@ -265,8 +331,9 @@ async function stopProcessing(): Promise<void> {
     // The response is the updated project, so the paused state comes from the
     // server rather than from an optimistic local flip.
     wizard.remember(await stopProjectProcessing(id))
-    stopPolling()
-    await refresh()
+    // Not stopped here: the worker finishes its current chunk and hands the
+    // rest back over the next seconds, and the counters should show that.
+    await refreshNow()
     toast.info(
       t('inspector.wizard.step3.toast.stopRequested'),
       t('inspector.wizard.step3.toast.stopBody'),
@@ -276,6 +343,15 @@ async function stopProcessing(): Promise<void> {
   } finally {
     busyAction.value = null
   }
+}
+
+/**
+ * Queue frames that were stored but never queued (the upload's own start call
+ * failed, or the tab was closed in between). The same call as Resume; offered
+ * here so the user does not have to walk back to step 2 for one button.
+ */
+async function startUnqueued(): Promise<void> {
+  await resumeProcessing()
 }
 
 /**
@@ -307,12 +383,44 @@ async function resumeProcessing(): Promise<void> {
   }
 }
 
+/**
+ * Analyse the failed frames again. The server re-queues them without
+ * rebuilding the 3D model; the counters then move through the usual polling.
+ */
+async function retryFailed(): Promise<void> {
+  const id = projectId.value
+  if (id === null || busyAction.value !== null) return
+
+  busyAction.value = 'retry'
+  try {
+    const result = await retryFailedFrames(id)
+    if (result.task_id === null) {
+      toast.info(t('inspector.retryFailed.nothing'))
+    } else {
+      toast.success(
+        t('inspector.retryFailed.started'),
+        t('inspector.retryFailed.startedBody', result.retried_images),
+      )
+    }
+    await refreshNow()
+  } catch (cause) {
+    toast.error(
+      t('inspector.retryFailed.failed'),
+      cause instanceof ApiError && cause.status === 409
+        ? t('inspector.retryFailed.busy')
+        : describeApiError(cause),
+    )
+  } finally {
+    busyAction.value = null
+  }
+}
+
 onMounted(async () => {
   const id = projectId.value
   if (id !== null) await wizard.loadProject(id)
 
   await refresh()
-  if (!isSettled.value) startPolling()
+  if (!isDone.value) startPolling()
   document.addEventListener('visibilitychange', onVisibilityChange)
 })
 
@@ -347,6 +455,25 @@ onUnmounted(() => {
     </div>
 
     <template v-else>
+      <!--
+        Demo mode: some frames' defects were fabricated because the model
+        weights were not loaded. Red and first, because every number below is
+        then not a measurement.
+      -->
+      <div
+        v-if="syntheticFrames > 0"
+        role="alert"
+        class="rounded-xl border border-red-300 bg-red-50 p-4 text-sm text-red-800"
+      >
+        <div class="flex items-start gap-2.5">
+          <AppIcon name="alert" class="mt-0.5 h-5 w-5 shrink-0 text-red-600" />
+          <div>
+            <p class="font-semibold">{{ t('inspector.wizard.step3.demo.title') }}</p>
+            <p class="mt-1">{{ t('inspector.wizard.step3.demo.body', syntheticFrames) }}</p>
+          </div>
+        </div>
+      </div>
+
       <!-- Stored but never queued: worth saying before the user waits on a bar. -->
       <div
         v-if="unqueuedFrames"
@@ -360,6 +487,15 @@ onUnmounted(() => {
             </p>
             <p class="mt-1">{{ t('inspector.wizard.step3.unqueued.hint') }}</p>
             <p class="mt-1">{{ t('inspector.wizard.step3.unqueued.hintAction') }}</p>
+            <button
+              type="button"
+              :disabled="busyAction !== null"
+              class="mt-3 inline-flex items-center gap-2 rounded-lg bg-amber-600 px-3 py-2 text-sm font-semibold text-white transition hover:bg-amber-700 disabled:cursor-not-allowed disabled:opacity-60"
+              @click="startUnqueued"
+            >
+              <AppIcon name="play" class="h-4 w-4" />
+              {{ t('inspector.wizard.step2.actions.start') }}
+            </button>
           </div>
         </div>
       </div>
@@ -458,7 +594,11 @@ onUnmounted(() => {
               <p class="text-xs text-slate-500">
                 <span v-if="isSettled" class="inline-flex items-center gap-1.5 font-medium text-emerald-700">
                   <AppIcon name="check" class="h-3.5 w-3.5" />
-                  {{ t('inspector.wizard.step3.state.finished') }}
+                  {{
+                    isDone
+                      ? t('inspector.wizard.step3.state.finished')
+                      : t('inspector.wizard.step3.state.analysisFinished')
+                  }}
                 </span>
                 <span v-else-if="isPaused" class="inline-flex items-center gap-1.5 font-medium text-violet-700">
                   <AppIcon name="pause" class="h-3.5 w-3.5" />
@@ -507,13 +647,6 @@ onUnmounted(() => {
               <span v-if="lastUpdated">
                 {{ t('inspector.wizard.step3.progress.updatedAt', { time: formatTime(lastUpdated) }) }}
               </span>
-              <span v-if="wizard.isQueued" class="inline-flex items-center gap-1.5">
-                <AppIcon name="check" class="h-3.5 w-3.5 text-emerald-600" />
-                {{ t('inspector.wizard.step3.progress.queuedAs', wizard.storedFrames) }}
-                <code class="rounded bg-slate-100 px-1.5 py-0.5 font-mono">
-                  {{ wizard.upload.taskId?.slice(0, 8) }}…
-                </code>
-              </span>
               <span v-if="pollError" class="font-medium text-red-600">{{ pollError }}</span>
               <!--
                 No "Refresh now" button: this screen polls on its own, retries a
@@ -532,19 +665,78 @@ onUnmounted(() => {
               class="rounded-xl border p-4"
               :class="counter.tile"
             >
-              <dt class="flex items-center gap-2 text-xs font-medium tracking-wide text-slate-600 uppercase">
-                <span class="h-2 w-2 rounded-full" :class="counter.dot" />
+              <!-- Smaller and wrapping below `sm`: in the two-column phone grid
+                   "ПРОАНАЛІЗОВАНО" was wider than its tile and squeezed the dot. -->
+              <dt
+                class="flex items-center gap-1.5 text-[11px] font-medium tracking-wide break-words text-slate-600 uppercase sm:gap-2 sm:text-xs"
+              >
+                <span class="h-2 w-2 shrink-0 rounded-full" :class="counter.dot" />
                 {{ counter.label }}
               </dt>
               <dd class="mt-2 text-2xl font-semibold text-slate-900 tabular-nums">{{ counter.count }}</dd>
             </div>
           </dl>
 
+          <!-- The 3D reconstruction, as its own stage after the frames. -->
+          <div
+            v-if="model3dState"
+            class="mt-4 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border p-4 text-sm"
+            :class="
+              model3dState === 'ready'
+                ? 'border-emerald-200 bg-emerald-50/60'
+                : model3dState === 'failed'
+                  ? 'border-red-200 bg-red-50/60'
+                  : 'border-blue-200 bg-blue-50/60'
+            "
+          >
+            <AppIcon name="cube" class="h-4 w-4 shrink-0 text-slate-500" />
+            <p class="min-w-0 flex-1 text-slate-800">
+              <span class="font-medium">{{ t('inspector.wizard.step3.model3d.label') }}:</span>
+              {{ model3dLabel }}
+            </p>
+            <RouterLink
+              v-if="model3dState === 'ready' || model3dState === 'failed' || model3dState === 'notStarted'"
+              :to="{ name: ROUTE_NAMES.projectModel3d, params: { projectId: projectId ?? '' } }"
+              class="shrink-0 text-sm font-medium text-blue-700 hover:underline"
+            >
+              {{ t('inspector.wizard.step3.model3d.open') }}
+            </RouterLink>
+            <div
+              v-if="model3dState === 'building'"
+              class="h-1.5 w-full overflow-hidden rounded-full bg-blue-100"
+              aria-hidden="true"
+            >
+              <div
+                class="h-full rounded-full bg-blue-500 transition-all duration-500"
+                :style="{ width: `${wizard.project?.model3d_progress ?? 0}%` }"
+              />
+            </div>
+          </div>
+
           <!-- Failure note -->
-          <p v-if="hasFailures" class="mt-4 text-sm text-red-700">
-            {{ t('inspector.wizard.step3.failures.lead', stats.failed) }}
-            {{ t('inspector.wizard.step3.failures.hint') }}
-          </p>
+          <div
+            v-if="hasFailures"
+            class="mt-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between"
+          >
+            <p class="text-sm text-red-700">
+              {{ t('inspector.wizard.step3.failures.lead', stats.failed) }}
+              {{ t('inspector.wizard.step3.failures.hint') }}
+            </p>
+            <button
+              type="button"
+              class="inline-flex shrink-0 items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 transition hover:bg-slate-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 disabled:cursor-not-allowed disabled:opacity-60"
+              :disabled="busyAction !== null || (stats?.processing ?? 0) > 0"
+              @click="retryFailed"
+            >
+              <span
+                v-if="busyAction === 'retry'"
+                class="h-4 w-4 animate-spin rounded-full border-2 border-slate-300 border-t-slate-600"
+                aria-hidden="true"
+              />
+              <AppIcon v-else name="refresh" class="h-4 w-4" />
+              {{ t('inspector.retryFailed.button') }}
+            </button>
+          </div>
 
           <!-- Worker hint -->
           <p v-if="stalledHint" class="mt-4 rounded-lg border border-slate-200 bg-slate-50 p-3 text-sm text-slate-600">
@@ -553,9 +745,6 @@ onUnmounted(() => {
                 seconds: (UNCHANGED_POLLS_BEFORE_HINT * POLL_MS) / 1000,
               })
             }}
-            <code class="rounded bg-white px-1.5 py-0.5 font-mono text-xs ring-1 ring-slate-200">docker compose ps</code>
-            <span aria-hidden="true">·</span>
-            <code class="rounded bg-white px-1.5 py-0.5 font-mono text-xs ring-1 ring-slate-200">docker compose logs worker</code>
           </p>
 
         </template>

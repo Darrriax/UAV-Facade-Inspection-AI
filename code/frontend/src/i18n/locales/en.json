@@ -1,8 +1,77 @@
 {
   "app": {
-    "name": "Facade Inspection",
-    "tagline": "Automated building facade inspection system",
-    "footer": "{name} · UAV facade inspection, YOLO defect detection, 3D reconstruction"
+    "name": "SkyInspect",
+    "footer": "{name}: Intelligent system for automated building facade inspection based on UAV image analysis"
+  },
+  "roles": {
+    "inspector": "Inspector",
+    "admin": "Administrator"
+  },
+  "pageTitles": {
+    "home": "Home",
+    "login": "Sign in",
+    "forbidden": "Access denied",
+    "notFound": "Page not found",
+    "administration": "Administration",
+    "inspectors": "Inspectors",
+    "newInspector": "New inspector",
+    "inspector": "Inspector",
+    "allProjects": "All projects",
+    "myProjects": "My projects",
+    "profile": "Profile",
+    "newProject": "New project",
+    "uploadPhotos": "Upload photos",
+    "processingStatus": "Processing status",
+    "workspace": "Workspace",
+    "model3d": "3D model",
+    "report": "Report"
+  },
+  "admin": {
+    "badge": "Admin",
+    "nav": {
+      "inspectors": "Inspectors"
+    },
+    "inspectors": {
+      "title": "Inspectors",
+      "count": "{n} inspector | {n} inspectors",
+      "newButton": "New inspector",
+      "listLabel": "Inspector accounts",
+      "loading": "Loading…",
+      "empty": "No inspector accounts yet.",
+      "noName": "No name set",
+      "active": "Active",
+      "inactive": "Inactive",
+      "activate": "Activate",
+      "deactivate": "Deactivate",
+      "selfToggleHint": "You cannot deactivate your own account here",
+      "selectPrompt": "Select an inspector to see their projects.",
+      "createdOn": "Created {date}",
+      "noProjects": "This inspector has no projects yet.",
+      "summary": {
+        "projects": "Projects",
+        "photos": "Photos",
+        "defects": "Defects"
+      },
+      "toast": {
+        "activated": "{email} activated",
+        "deactivated": "{email} deactivated",
+        "toggleFailed": "Could not change the account status"
+      }
+    },
+    "createInspector": {
+      "title": "New inspector",
+      "subtitle": "Create an inspector account with a starting password.",
+      "email": "Email",
+      "password": "Initial password",
+      "passwordHint": "At least {n} characters.",
+      "handoffNote": "Share the email and password with the inspector yourself. They can change the password from their profile.",
+      "cancel": "Cancel",
+      "submit": "Create inspector",
+      "submitting": "Creating…",
+      "toast": {
+        "created": "Inspector {email} created"
+      }
+    }
   },
   "nav": {
     "main": "Main",
@@ -14,14 +83,66 @@
     "openMenu": "Open menu",
     "closeMenu": "Close menu"
   },
+  "profile": {
+    "eyebrow": "Profile",
+    "title": "Account settings",
+    "subtitle": "Personal details, profile photo and sign-in password.",
+    "details": {
+      "title": "Personal details",
+      "firstName": "First name",
+      "lastName": "Last name",
+      "email": "Email",
+      "emailHint": "Only an administrator can change the email address.",
+      "phone": "Phone",
+      "phoneHint": "Choose the country code and enter the number without it.",
+      "phonePlaceholder": "67 123 45 67",
+      "phoneCodeLabel": "Country calling code",
+      "uavType": "UAV type",
+      "uavTypePlaceholder": "e.g. DJI Mavic 3E",
+      "uavTypeHint": "Printed in inspection reports.",
+      "save": "Save changes",
+      "saving": "Saving…",
+      "saved": "Changes saved."
+    },
+    "avatar": {
+      "title": "Profile photo",
+      "alt": "Profile photo",
+      "formats": "JPEG, PNG, TIFF or WebP · up to {size}",
+      "upload": "Upload photo",
+      "replace": "Replace photo",
+      "uploading": "Uploading…",
+      "loading": "Uploading photo…",
+      "invalidFile": "Only JPEG, PNG, TIFF or WebP — other formats are not accepted.",
+      "tooLarge": "The file is {size}; the limit is {limit}.",
+      "updated": "Profile photo updated.",
+      "delete": "Delete photo",
+      "deleteConfirm": "Delete your profile photo?",
+      "deleteConfirmAction": "Yes, delete",
+      "deleting": "Deleting…",
+      "deleted": "Profile photo deleted."
+    },
+    "password": {
+      "title": "Password",
+      "subtitle": "The new password takes effect as soon as it is saved.",
+      "current": "Current password",
+      "new": "New password",
+      "confirm": "Repeat password",
+      "hint": "At least {n} characters.",
+      "tooShort": "The password must contain at least {n} characters.",
+      "mismatch": "The passwords do not match.",
+      "submit": "Change password",
+      "saving": "Saving…",
+      "saved": "Password changed. Other sign-in sessions have been ended.",
+      "currentRequired": "Enter your current password."
+    }
+  },
   "common": {
     "cancel": "Cancel",
     "close": "Close",
     "tryAgain": "Try again"
   },
   "language": {
-    "label": "Language",
-    "switchTo": "Switch to {language}"
+    "label": "Language"
   },
   "status": {
     "draft": "Draft",
@@ -41,6 +162,8 @@
       "password": "Password",
       "submit": "Sign in",
       "submitting": "Signing in…",
+      "showPassword": "Show password",
+      "hidePassword": "Hide password",
       "errors": {
         "invalidCredentials": "Incorrect email or password.",
         "deactivated": "This account has been deactivated. Contact an administrator."
@@ -48,7 +171,18 @@
     }
   },
   "inspector": {
+    "retryFailed": {
+      "button": "Retry processing",
+      "aria": "Retry processing of the failed frames of project {name}",
+      "title": "Retry processing of {n} failed frame | Retry processing of {n} failed frames",
+      "started": "Processing started again",
+      "startedBody": "{n} frame is queued for analysis again. The 3D model is not rebuilt. | {n} frames are queued for analysis again. The 3D model is not rebuilt.",
+      "nothing": "There are no failed frames any more.",
+      "busy": "Frames of this project are being analysed right now. Retry once that run has finished.",
+      "failed": "Could not retry processing"
+    },
     "counts": {
+      "pending": "Counted once the 3D model is ready",
       "photos": "{n} photo | {n} photos",
       "defects": "{n} defect | {n} defects",
       "frames": "{n} frame | {n} frames",
@@ -58,6 +192,7 @@
       "name": "Project name",
       "namePlaceholder": "Residential complex «Soniachnyi»",
       "nameRequired": "Give the project a name.",
+      "nameTaken": "A project with this name already exists.",
       "location": "Location",
       "locationPlaceholder": "Kyiv, Velyka Vasylkivska 12",
       "description": "Description",
@@ -77,17 +212,17 @@
       "untitled": "Untitled project",
       "steps": {
         "aria": "Creation steps",
+        "stepNumber1": "Step 1",
+        "stepNumber2": "Step 2",
+        "stepNumber3": "Step 3",
         "details": {
-          "label": "Details",
-          "hint": "Name, location, cover photo"
+          "label": "Details"
         },
         "upload": {
-          "label": "Upload",
-          "hint": "UAV frames, folder or batches"
+          "label": "Upload"
         },
         "processing": {
-          "label": "Processing",
-          "hint": "YOLO detection and 3D status"
+          "label": "Processing"
         }
       },
       "step1": {
@@ -103,14 +238,17 @@
         "retryUpload": "Retry the upload",
         "continueWithoutCover": "Continue without a cover",
         "modelOutput": "Model output",
-        "modelOutputHelp": "A 3D reconstruction adds a photogrammetry pass, so processing takes longer.",
         "generate3d": "Generate a 3D model",
-        "create": "Create project and continue",
-        "creating": "Creating…"
+        "create": "Continue",
+        "creating": "Creating…",
+        "detectDefects": "Detect defects",
+        "detectDefectsHelp": "The YOLO model looks for cracks and spalling on every frame.",
+        "generate3dHelp": "A 3D model of the building assembled from the photos. Processing takes longer.",
+        "needOneOutput": "Turn on at least one: defect detection or the 3D model, otherwise processing has nothing to do."
       },
       "step2": {
         "title": "Upload UAV photos",
-        "help": "Drop the whole sortie folder, or pick files. {size} per frame. A large selection is sent in batches — up to {files} files, {concurrency} at a time.",
+        "help": "Drag in the folder with the frames or choose files. Up to {size} per frame.",
         "queued3d": "3D reconstruction queued after detection",
         "queueFailure": {
           "title": "{n} frame is stored, but processing was not started. | {n} frames are stored, but processing was not started.",
@@ -136,7 +274,8 @@
           "dismiss": "Dismiss the skipped-files notice",
           "empty": "empty file",
           "notImage": "not a JPEG, PNG, TIFF or WebP",
-          "tooLarge": "{size} is over the {limit} per-file limit"
+          "tooLarge": "{size} is over the {limit} per-file limit",
+          "sidecars": "{n} more DJI sidecar file (.SRT, .LRF) skipped: it is not needed for the analysis. | {n} more DJI sidecar files (.SRT, .LRF) skipped: they are not needed for the analysis."
         },
         "selection": {
           "files": "{n} frame selected | {n} frames selected",
@@ -175,8 +314,9 @@
           "uploadedBody": "Stored in {batches} batches. Starting the analysis…",
           "uploadedBodyOne": "Stored in one batch. Starting the analysis…",
           "queued": "{n} frame queued for analysis | {n} frames queued for analysis",
-          "queuedBody": "Task {task}… is running on the worker.",
-          "queueFailed": "Could not start processing"
+          "queuedBody": "The analysis will start in a few seconds.",
+          "queueFailed": "Could not start processing",
+          "duplicates": "{n} frame is already in the project, so it was skipped. | {n} frames are already in the project, so they were skipped."
         }
       },
       "step3": {
@@ -191,18 +331,19 @@
           "finished": "Pipeline finished",
           "stopped": "Stopped — nothing is being processed",
           "refreshing": "Refreshing every {seconds} s",
-          "paused": "Polling paused"
+          "paused": "Polling paused",
+          "analysisFinished": "Frame analysis finished"
         },
         "paused": {
           "title": "Analysis stopped",
-          "remaining": "{n} frame is still waiting to be analysed | {n} frames are still waiting to be analysed",
+          "remaining": "{n} frame has not been analysed yet. | {n} frames have not been analysed yet.",
           "everyFrame": "Every frame was analysed before the stop.",
           "kept": "The frames already analysed keep their results, including any defects already found."
         },
         "unqueued": {
           "title": "{n} frame from this session is stored, but analysis was never started. | {n} frames from this session are stored, but analysis was never started.",
           "hint": "They stay pending until processing is queued — nothing is coming for them in the meantime.",
-          "hintAction": "Go back to the upload step and press “Start processing”: the frames are then queued without being re-uploaded."
+          "hintAction": "Press “Start processing”: the frames are queued without uploading them again."
         },
         "empty": {
           "title": "No frames uploaded yet",
@@ -211,15 +352,14 @@
         },
         "progress": {
           "frames": "{processed} of {total} frames processed",
-          "updatedAt": "Updated at {time}",
-          "queuedAs": "{n} frame queued as task | {n} frames queued as task"
+          "updatedAt": "Updated at {time}"
         },
         "failures": {
           "lead": "{n} frame failed. | {n} frames failed.",
-          "hint": "Those rows keep their “failed” status — upload the same files again to run them."
+          "hint": "These frames are marked as failed. Press “Retry processing” to analyse them again."
         },
         "stalled": {
-          "text": "Nothing has changed for {seconds} s while frames are still pending. Two things cause that: the batch was never queued, or no worker is consuming the queue. The second is checked with:"
+          "text": "Nothing has changed for {seconds} s. The processing service may be busy with another project or not running. If this goes on, contact an administrator."
         },
         "actions": {
           "stop": "Stop processing",
@@ -239,6 +379,20 @@
           "resumed": "Analysis resumed",
           "resumedBody": "{n} frame queued for analysis. | {n} frames queued for analysis.",
           "resumeFailed": "Could not resume the analysis"
+        },
+        "demo": {
+          "title": "Demo mode: the defects are not real",
+          "body": "The YOLO model was not loaded for {n} frame, so its defects were generated artificially. Do not use these results. | The YOLO model was not loaded for {n} frames, so their defects were generated artificially. Do not use these results."
+        },
+        "model3d": {
+          "label": "3D model",
+          "waiting": "waiting for the build to start",
+          "building": "building",
+          "buildingPercent": "building · {percent}%",
+          "ready": "ready",
+          "failed": "failed",
+          "notStarted": "has not started building yet, check the 3D model page",
+          "open": "Open the 3D model"
         }
       },
       "toast": {
@@ -255,11 +409,72 @@
       "projectUnavailable": {
         "title": "This project cannot be opened.",
         "back": "Back to my projects"
-      }
+      },
+      "eyebrowExisting": "Inspection project"
+    },
+    "comment": {
+      "title": "Comment",
+      "label": "Comment on this damage",
+      "placeholder": "What is damaged, how large it is, what needs doing…",
+      "save": "Save comment",
+      "saving": "Saving…",
+      "saved": "Comment saved",
+      "savedBody": "The note is stored with the damage and will appear in the report.",
+      "saveFailed": "Could not save the comment",
+      "selectObject": "Select an object on the frame to write about it.",
+      "empty": "No comment yet.",
+      "sharedHint": "This defect is on {n} photos; the comment is shared in 3D and the report."
+    },
+    "report": {
+      "tab": "Report",
+      "title": "Inspection report",
+      "missingId": "This URL is missing a project id.",
+      "loadError": "Could not build this project's report.",
+      "loading": "Building the report…",
+      "download": "Download PDF",
+      "preparing": "Generating the PDF…",
+      "downloadFailed": "Could not generate the PDF",
+      "generated": "Generated {date}",
+      "summary": {
+        "total": "{n} defect | {n} defects",
+        "crack": "{n} crack | {n} cracks",
+        "spalling": "{n} spalling | {n} spalling",
+        "frames": "{n} frame | {n} frames"
+      },
+      "entry": {
+        "title": "Defect {index}",
+        "type": "Type",
+        "confidence": "Model confidence",
+        "sources": "{n} photo | {n} photos",
+        "building": "Damage photo",
+        "location": "Position on the building",
+        "loadingModel": "Preparing the 3D view…",
+        "noModel": "The 3D view is unavailable.",
+        "photo": "Photo",
+        "comment": "Comment",
+        "handDrawn": "Marked by hand"
+      },
+      "empty": {
+        "title": "Nothing to report yet",
+        "body": "The report lists the damage mapped onto the 3D model. Build the model and confirm the masks, and every defect appears here with the photo that shows it best.",
+        "action": "Open the 3D model"
+      },
+      "meta": {
+        "inspector": "Inspector",
+        "flightDate": "Flight date",
+        "uav": "UAV",
+        "notSpecified": "not specified",
+        "uavHint": "The UAV type can be set in your profile settings."
+      },
+      "noModel": {
+        "title": "The report will appear once the 3D model is built",
+        "body": "Damage in the report is placed on the building's 3D model. As soon as the model is ready, every confirmed defect will appear here.",
+        "action": "Open the 3D model"
+      },
+      "downloadEmpty": "The PDF becomes available as soon as the report has defects."
     },
     "workspace": {
       "back": "Dashboard",
-      "untitled": "Project workspace",
       "missingId": "This URL is missing a project id.",
       "loadError": "Could not open this project.",
       "loading": "Loading project workspace…",
@@ -270,7 +485,8 @@
       "tools": {
         "title": "Tools",
         "brush": "Brush",
-        "eraser": "Eraser"
+        "eraser": "Eraser",
+        "width": "Width"
       },
       "objects": {
         "title": "Objects on this frame",
@@ -288,8 +504,9 @@
         "group": "Project view",
         "defects2d": "2D defects",
         "model3d": "3D model",
-        "annotated": "Show the annotated view",
-        "plain": "Show the original photo"
+        "photo": "Original photo",
+        "defects": "Recognised defects",
+        "next": "Switch view: {mode}"
       },
       "frame": {
         "counter": "frame {index} / {total}",
@@ -324,46 +541,112 @@
         "cleared": "Confirmation cleared",
         "confirmedBody": "The review state is stored with the detection.",
         "confirmedManyBody": "{n} detection recorded together. | {n} detections recorded together.",
-        "updateFailed": "Could not update this object"
+        "updateFailed": "Could not update this object",
+        "paintFailed": "Could not save this stroke",
+        "strokeTooComplex": "This stroke makes the mask too complex to store. Try a shorter stroke."
+      },
+      "demoMode": "Demo mode: the defects are not real. The YOLO model was not loaded for {n} frame, so its defects were generated artificially. | Demo mode: the defects are not real. The YOLO model was not loaded for {n} frames, so their defects were generated artificially.",
+      "history": {
+        "undo": "Undo",
+        "redo": "Redo",
+        "title": "Edit history"
+      },
+      "filter": {
+        "label": "Show frames",
+        "all": "All frames",
+        "defects": "Only with defects",
+        "unverified": "Only unconfirmed",
+        "emptyTitle": "No frames in this category",
+        "emptyBody": "Choose another category in the filter above."
+      },
+      "fullscreen": "Original, full screen (F)",
+      "classSwitch": {
+        "change": "Change class: {label}",
+        "predicted": "The model predicted: {label}",
+        "group": "Defect class"
+      },
+      "keys": {
+        "title": "Keyboard shortcuts",
+        "frames": "Previous / next frame",
+        "confirm": "Confirm the selected object",
+        "masks": "Show or hide masks",
+        "fullscreen": "Original, full screen",
+        "close": "Close the full-screen view",
+        "undo": "Undo",
+        "redo": "Redo"
       }
     },
     "model3d": {
-  "back": "Dashboard",
-  "missingId": "This URL is missing a project id.",
-  "loadError": "Could not open this project.",
-  "loading": "Loading project…",
-  "review2d": "Review the 2D defects",
-  "build": "Build the 3D model",
-      "buildingAction": "Starting…",
-      "stop": "Stop",
+      "back": "Dashboard",
+      "missingId": "This URL is missing a project id.",
+      "loadError": "Could not open this project.",
+      "loading": "Loading project…",
+      "review2d": "Review the 2D defects",
       "notRequested": {
         "title": "No 3D model was requested",
         "body": "This project was created without a 3D reconstruction, so photogrammetry never ran for it. The frame analysis is available in the 2D view."
       },
-      "panel": {
-        "title": "No 3D model yet",
-        "quality": "Feature quality",
-        "source": "The project holds {total} frames.",
-        "noFrames": "The project has no frames to reconstruct a building from — upload the UAV photos first."
-      },
-      "run": {
-        "failed": "The reconstruction did not finish",
-        "preparing": "Preparing this project's frames…",
-        "uploading": "Reading and sending frames: {done} of {total}",
-        "queued": "Queued behind another reconstruction in NodeODM",
-        "processing": "NodeODM is processing the frames…",
-        "retrieving": "Downloading the 3D model…",
-        "saving": "Storing the model…",
-        "done": "Model built",
-        "stopped": "Stopped",
-        "saveFailed": "The model was not stored — it will be gone after a page reload. ",
-        "stage": "Reconstruction progress"
+      "photo": {
+        "loading": "Finding the frame that shows this defect best…",
+        "failed": "This defect's photo could not be opened.",
+        "close": "Close",
+        "expand": "Open full screen",
+        "zoomIn": "Zoom in",
+        "zoomOut": "Zoom out",
+        "zoomReset": "Fit to screen"
       },
       "viewer": {
         "downloading": "Downloading the 3D model…",
         "preparing": "Preparing the scene…",
         "failedTitle": "The 3D model could not be displayed.",
         "failedBody": "The signed URL may have expired, or the browser could not render the WebGL scene. Switch to the 2D defects — the analysis is unaffected."
+      },
+      "actions": {
+        "build": "Build model",
+        "rebuild": "Rebuild model",
+        "starting": "Starting…",
+        "startFailed": "Could not start the model build"
+      },
+      "confirmRebuild": {
+        "title": "Rebuild the 3D model?",
+        "body": "A new model will be built from all of the project's frames and will replace the current one. This takes from a few minutes to a few hours; the current model stays visible meanwhile.",
+        "confirm": "Rebuild"
+      },
+      "state": {
+        "building": {
+          "title": "Building the 3D model",
+          "body": "The model is built automatically from the project's frames. It takes from a few minutes to a few hours, depending on the number of frames.",
+          "stage": "Reconstruction progress",
+          "chip": "Building a new model · {percent}%",
+          "chipWaiting": "Building a new model"
+        },
+        "failed": {
+          "title": "The 3D model was not built",
+          "details": "Details",
+          "keptTitle": "The model could not be rebuilt",
+          "keptBody": "The previous model is shown."
+        },
+        "notStarted": {
+          "title": "The 3D model has not been built yet",
+          "body": "The model is usually built automatically after the frames are processed. You can also start it manually."
+        }
+      },
+      "errors": {
+        "tooFewFrames": "A 3D model needs at least 3 frames.",
+        "download": "The frames could not be read from storage.",
+        "timeout": "The reconstruction took too long and was stopped.",
+        "reconstruction": "The model could not be reconstructed from these frames: there may be too little overlap between the photos.",
+        "stale": "The build stopped responding (the processing service may have restarted).",
+        "unexpected": "An unexpected error occurred during the build.",
+        "generic": "The model build failed."
+      },
+      "list": {
+        "title": "Defects on the model",
+        "show": "Show the defect list",
+        "hide": "Hide the defect list",
+        "showAll": "Show the whole model",
+        "empty": "There are no confirmed defects on the model yet.",
+        "focus": "Zoom to the defect: {label}"
       }
     },
     "dashboard": {
@@ -374,6 +657,19 @@
         "inProgress": "{n} in progress"
       },
       "createProject": "Create new project",
+      "rules": {
+        "title": "Shooting rules",
+        "intro": "For accurate defect analysis, shoot the facade like this:",
+        "items": {
+          "angle": "For defect analysis, shoot straight on, with no camera tilt.",
+          "distance": "Keep the distance to the facade at about 3–5 m.",
+          "frame": "The facade should fill most of the frame, with no cut-off edges.",
+          "overlap": "Overlap neighbouring shots by about 60–70% so the whole facade is covered.",
+          "light": "Keep lighting even: no harsh shadows and no sun directly in the lens.",
+          "model3d": "For the 3D model, shoot from about 10 m with the camera tilted."
+        },
+        "continue": "Got it, continue"
+      },
       "loadError": "Could not load your projects.",
       "more": "Showing the {shown} most recent of {total} projects.",
       "empty": {
@@ -388,8 +684,18 @@
           "progress": "View processing progress",
           "workspace": "Open workspace"
         },
-        "failed": "{n} failed",
-        "failedTitle": "{n} frame could not be analysed | {n} frames could not be analysed",
+        "failed": "{n} error | {n} errors",
+        "failedTitle": "{n} frame could not be processed: an upload or analysis error. You can review it in the workspace. | {n} frames could not be processed: an upload or analysis error. You can review them in the workspace.",
+        "defects3d": "{n} defect on 3D | {n} defects on 3D",
+        "review": "Confirmed: {verified} of {total}",
+        "reviewFrames": "Confirmed on photos: {verified} of {total}",
+        "model3d": {
+          "ready": "3D ready",
+          "building": "3D building",
+          "buildingPercent": "3D building · {percent}%",
+          "failed": "3D failed",
+          "none": "3D not built"
+        },
         "edit": "Edit project {name}",
         "editTitle": "Edit “{name}”",
         "delete": "Delete project {name}",
@@ -410,18 +716,60 @@
       },
       "dialog": {
         "title": "Edit project “{name}”",
-        "photoHelp": "The cover image on the project card. Uploading a new one replaces the current cover.",
         "photoAlt": "Project cover photo",
         "currentPhoto": "Current cover photo",
         "selectedPhoto": "Selected cover photo",
         "photoFailed": "The cover photo could not be uploaded: {error}",
+        "photoDeleteFailed": "The cover photo could not be deleted: {error}",
+        "deletePhoto": "Delete",
+        "photoWillBeDeleted": "The cover will be deleted when you save.",
+        "undoPhotoDelete": "Undo",
         "save": "Save changes",
         "saving": "Saving…",
         "toastSaved": "Project updated",
         "toastSavedBody": "“{name}” is up to date.",
         "toastSaveFailed": "Could not save the project",
-        "toastPhotoFailed": "Details saved, but the cover photo failed"
+        "toastPhotoFailed": "Details saved, but the cover photo failed",
+        "toastPhotoDeleteFailed": "Details saved, but the cover photo was not deleted"
       }
+    },
+    "projectView": {
+      "untitled": "Project"
+    }
+  },
+  "units": {
+    "b": "B",
+    "kb": "KB",
+    "mb": "MB",
+    "gb": "GB"
+  },
+  "errors": {
+    "network": "Cannot reach the server. Check the network and try again.",
+    "400": "The server could not process the request.",
+    "401": "Your session has ended. Please sign in again.",
+    "403": "You do not have access to this action.",
+    "404": "Not found: it may have been deleted or is not available to you.",
+    "409": "This conflicts with existing data.",
+    "413": "The file or request is too large.",
+    "415": "Unsupported file type.",
+    "422": "The data did not pass validation.",
+    "429": "Too many requests. Please wait a moment.",
+    "500": "Server error. Please try again later.",
+    "503": "The service is temporarily unavailable. Please try again later.",
+    "generic": "Something went wrong. Please try again.",
+    "details": "Details: {details}",
+    "validation": {
+      "generic": "The data did not pass validation.",
+      "missing": "This field is required.",
+      "string_too_long": "Too long: at most {max} characters.",
+      "string_too_short": "Too short: at least {min} characters.",
+      "email": "This is not a valid email address.",
+      "phone": "This is not a valid phone number.",
+      "number": "This must be a number.",
+      "range": "The value is out of the allowed range.",
+      "extra_forbidden": "This field cannot be changed here.",
+      "current_password_incorrect": "The current password is incorrect.",
+      "password_unchanged": "The new password must differ from the current one."
     }
   }
 }

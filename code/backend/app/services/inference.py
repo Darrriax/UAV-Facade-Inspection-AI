@@ -39,6 +39,7 @@ import logging
 import math
 import os
 import random
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -79,15 +80,39 @@ class DetectedDefect:
     defect_class: DefectClass
     confidence: float
     rings: list[list[dict[str, float]]]
+    #: The unfiltered YOLO rings, kept for debugging once ``rings`` has been
+    #: intersected with the facade. None when no facade filter ran.
+    raw_rings: list[list[dict[str, float]]] | None = None
 
     def as_row(self, image_id: Any) -> dict[str, Any]:
         return {
             "image_id": image_id,
             "defect_class": self.defect_class,
+            # The model's own answer, frozen: `defect_class` may later be
+            # corrected by an inspector, this one is the audit trail.
+            "predicted_class": self.defect_class,
             "confidence_score": self.confidence,
             "mask_polygon": self.rings,
+            "raw_mask_polygon": self.raw_rings,
             "is_verified": False,
         }
+
+
+@dataclass(slots=True, frozen=True)
+class FrameInferenceResult:
+    """One frame's outcome from a chunked child process.
+
+    ``error`` is a string rather than an exception because it crosses a pickle
+    boundary, and an exception raised in a child process is not reliably
+    picklable. ``synthetic`` and ``unavailable_reason`` travel with the result
+    because the child is the process that loads the checkpoint; the parent must
+    not load a second copy just to learn whether the weights are missing.
+    """
+
+    detections: list[DetectedDefect] | None = None
+    error: str | None = None
+    synthetic: bool = False
+    unavailable_reason: str | None = None
 
 
 class ModelUnavailable(Exception):
@@ -174,9 +199,35 @@ class InferenceService:
         self._model_or_none()
         return self._unavailable_reason
 
+    def fuse_model(self) -> None:
+        """Fuse Conv/BN layers once for this process, if the model is present.
+
+        Fusion is a graph optimisation, not a change to the weights the model
+        represents; it is worth paying once per child rather than per frame. A
+        checkpoint that cannot be fused still produces valid unfused
+        detections, so a fusion failure is logged and swallowed.
+        """
+        model = self._model_or_none()
+        if model is None:
+            return
+        try:
+            model.fuse(verbose=False, imgsz=settings.YOLO_IMAGE_SIZE)
+        except Exception:  # noqa: BLE001 - fusion is optional; unfused inference is valid
+            logger.exception("Could not fuse YOLO model; continuing without fusion")
+
     # ----------------------------------------------------------------- detect
-    def detect(self, image_path: Path, *, seed: str | None = None) -> list[DetectedDefect]:
+    def detect(
+        self,
+        image_path: Path,
+        *,
+        seed: str | None = None,
+        region: tuple[int, int, int, int] | None = None,
+    ) -> list[DetectedDefect]:
         """Detect defects in one frame.
+
+        ``region`` is an optional pixel box ``(x0, y0, x1, y1)`` of the frame. When
+        given, the model sees only that crop, and the returned rings are mapped
+        back to normalised coordinates of the full frame.
 
         Raises whatever the model raises for a genuinely bad image (unreadable
         file, decode error) so the caller can mark that one frame ``failed``
@@ -200,8 +251,33 @@ class InferenceService:
         # (conf=0.01, iou=0.7, imgsz=1280, retina masks), not Ultralytics'
         # defaults, and nothing re-applies defaults downstream of here: the
         # polygons below are read straight off the result of this one call.
+        if region is None:
+            results = model.predict(
+                source=str(image_path),
+                imgsz=settings.YOLO_IMAGE_SIZE,
+                conf=settings.YOLO_CONFIDENCE_THRESHOLD,
+                iou=settings.YOLO_IOU_THRESHOLD,
+                retina_masks=settings.YOLO_RETINA_MASKS,
+                device=settings.YOLO_DEVICE,
+                verbose=False,
+            )
+            return self._parse(results, model)
+
+        # Crop with cv2.imread, the same loader Ultralytics uses for file paths,
+        # so EXIF orientation and channel order match the full-frame run.
+        import cv2
+        from dataclasses import replace
+
+        frame = cv2.imread(str(image_path))
+        if frame is None:
+            raise ValueError(f"could not read image {image_path.name}")
+        full_height, full_width = frame.shape[:2]
+        x0, y0, x1, y1 = region
+        crop = frame[y0:y1, x0:x1]
+        crop_height, crop_width = crop.shape[:2]
+
         results = model.predict(
-            source=str(image_path),
+            source=crop,
             imgsz=settings.YOLO_IMAGE_SIZE,
             conf=settings.YOLO_CONFIDENCE_THRESHOLD,
             iou=settings.YOLO_IOU_THRESHOLD,
@@ -209,7 +285,20 @@ class InferenceService:
             device=settings.YOLO_DEVICE,
             verbose=False,
         )
-        return self._parse(results, model)
+
+        def to_frame(ring: list[dict[str, float]]) -> list[dict[str, float]]:
+            return [
+                {
+                    "x": round(min(max((x0 + p["x"] * crop_width) / full_width, 0.0), 1.0), 6),
+                    "y": round(min(max((y0 + p["y"] * crop_height) / full_height, 0.0), 1.0), 6),
+                }
+                for p in ring
+            ]
+
+        return [
+            replace(d, rings=[to_frame(ring) for ring in d.rings])
+            for d in self._parse(results, model)
+        ]
 
     def _parse(self, results: list[Any], model: Any) -> list[DetectedDefect]:
         names: dict[int, str] = getattr(model, "names", {}) or {}
@@ -378,7 +467,109 @@ class InferenceService:
         return polygon if len(polygon) >= MIN_POLYGON_POINTS else []
 
 
+# --------------------------------------------------------------- child process
+def detect_many_in_subprocess(
+    frames: Sequence[tuple[Path, str]],
+) -> list[FrameInferenceResult]:
+    """Run a chunk of frames in one child process.
+
+    The child loads and fuses the checkpoint once, then calls
+    ``InferenceService.detect`` for each frame. That is the difference from
+    :func:`detect_in_subprocess`: a fresh interpreter per frame guarantees the
+    YOLO runtime's mask tensors are returned to the OS, but pays the import and
+    model-load cost for every frame. A child per *chunk* keeps the memory bound
+    (the child exits after the chunk) while amortising that cost.
+
+    Per-frame failures are returned as ``FrameInferenceResult.error`` so one
+    unreadable frame does not discard the rest of the chunk. A failure of the
+    child process itself is raised to the caller.
+    """
+    if not frames:
+        return []
+
+    import pickle
+    import subprocess
+    import sys
+    import tempfile
+
+    # Celery prefork workers are daemonic and may not start multiprocessing
+    # children, so the child is a separate interpreter started with subprocess.
+    backend_dir = Path(__file__).resolve().parents[2]
+    code = (
+        "import os, pickle, sys\n"
+        "threads = max(1, os.cpu_count() or 1)\n"
+        "os.environ['OMP_NUM_THREADS'] = str(threads)\n"
+        "os.environ['MKL_NUM_THREADS'] = str(threads)\n"
+        "os.environ['OPENBLAS_NUM_THREADS'] = str(threads)\n"
+        "import torch\n"
+        "torch.set_num_threads(threads)\n"
+        "from pathlib import Path\n"
+        "from app.services.inference import FrameInferenceResult, InferenceService\n"
+        "service = InferenceService()\n"
+        "service.fuse_model()\n"
+        "synthetic = service.is_synthetic\n"
+        "reason = service.unavailable_reason\n"
+        "with open(sys.argv[1], 'rb') as handle:\n"
+        "    frames = pickle.load(handle)\n"
+        "results = []\n"
+        "for image_path, seed in frames:\n"
+        "    try:\n"
+        "        detections = service.detect(Path(image_path), seed=seed)\n"
+        "        results.append(FrameInferenceResult(\n"
+        "            detections=detections,\n"
+        "            synthetic=synthetic,\n"
+        "            unavailable_reason=reason,\n"
+        "        ))\n"
+        "    except Exception as exc:\n"
+        "        results.append(FrameInferenceResult(\n"
+        "            error=f'{type(exc).__name__}: {exc}',\n"
+        "            synthetic=synthetic,\n"
+        "            unavailable_reason=reason,\n"
+        "        ))\n"
+        "with open(sys.argv[2], 'wb') as handle:\n"
+        "    pickle.dump(results, handle)\n"
+    )
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        input_path = Path(tmp_dir) / "frames.pkl"
+        result_path = Path(tmp_dir) / "detections.pkl"
+        with input_path.open("wb") as handle:
+            pickle.dump([(str(path), seed) for path, seed in frames], handle)
+        completed = subprocess.run(
+            [sys.executable, "-c", code, str(input_path), str(result_path)],
+            cwd=backend_dir,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if completed.returncode != 0 or not result_path.exists():
+            detail = (completed.stderr or completed.stdout or "").strip()[-2000:]
+            raise RuntimeError(
+                f"detection process failed (exit {completed.returncode}): {detail}"
+            )
+        with result_path.open("rb") as handle:
+            return pickle.load(handle)
+
+
+def detect_in_subprocess(image_path: Path, seed: str) -> list[DetectedDefect]:
+    """Run one frame's detection in a child process.
+
+    A convenience wrapper around :func:`detect_many_in_subprocess`; callers
+    with several frames should use the chunked function so the interpreter and
+    checkpoint load are paid once. Kept for callers that genuinely need
+    one-frame isolation and for the existing per-frame contract.
+    """
+    results = detect_many_in_subprocess([(image_path, seed)])
+    if not results:
+        raise RuntimeError("detection process returned no result")
+    result = results[0]
+    if result.error is not None:
+        raise RuntimeError(result.error)
+    return result.detections or []
+
+
 # --------------------------------------------------------------- synthetic mode
+
+
 def synthetic_defects(seed: str) -> list[DetectedDefect]:
     """Fabricate crack/spalling-like polygons for pipeline testing.
 

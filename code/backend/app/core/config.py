@@ -61,6 +61,11 @@ class Settings(BaseSettings):
     CELERY_RESULT_BACKEND: str | None = None
     # Run tasks inline (useful for tests) instead of dispatching to a worker.
     CELERY_TASK_ALWAYS_EAGER: bool = False
+    #: Redis redelivers an unacked task after this many seconds. With
+    #: ``task_acks_late`` a long CPU job is still unacked while it runs, so this
+    #: must exceed the longest task: a 395-frame 3D build took 7,360 s, well past
+    #: Redis' one-hour default. 24 h leaves room above the 4 h NodeODM budget.
+    CELERY_VISIBILITY_TIMEOUT_SECONDS: int = 24 * 60 * 60
 
     # ------------------------------- object storage (Garage, S3-compatible)
     S3_ENDPOINT_URL: str = "http://localhost:3900"
@@ -96,8 +101,12 @@ class Settings(BaseSettings):
     # MUST be replaced in any non-local environment.
     JWT_SECRET_KEY: str = "change-me-in-production"
     JWT_ALGORITHM: str = "HS256"
-    JWT_ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
-    JWT_REFRESH_TOKEN_EXPIRE_DAYS: int = 7
+    # Eight hours: one working session. There is no refresh-token flow, so this
+    # TTL *is* the session length - at the former 30 minutes an inspector was
+    # signed out mid-way through reviewing masks. (A ``JWT_REFRESH_TOKEN_EXPIRE_DAYS``
+    # setting used to sit here too; nothing ever read it, so it was removed rather
+    # than left to suggest a refresh flow that does not exist.)
+    JWT_ACCESS_TOKEN_EXPIRE_MINUTES: int = 480
 
     # --------------------------------------------------------- AI inference
     # Trained YOLOv9-c segmentation weights (CUBIT-InSeg: crack, spalling).
@@ -123,7 +132,23 @@ class Settings(BaseSettings):
     YOLO_MAX_DETECTIONS_PER_IMAGE: int = 300
     #: When the weights are missing, emit synthetic defects instead of failing
     #: the batch. Intended for pipeline testing before best.pt is available.
-    YOLO_ALLOW_SYNTHETIC_FALLBACK: bool = True
+    #: Off by default: a missing or unloadable checkpoint must fail the frames
+    #: loudly rather than fill a real project with invented cracks. When it is
+    #: switched on, each fabricated frame is flagged (`is_synthetic`) and the UI
+    #: shows a "demo mode" banner.
+    YOLO_ALLOW_SYNTHETIC_FALLBACK: bool = False
+
+    # ------------------------------------------------------ facade pitch gate
+    #: The detector only sees frames shot square to the facade: a frame whose XMP
+    #: GimbalPitchDegree (DJI scale: -90 straight down, 0 horizontal) is more than
+    #: this many degrees from horizontal is skipped before any network runs. The
+    #: inspection method flies two passes - far and tilted for the 3D model, close
+    #: (3-5 m) and level for the damage - and the model was trained on the level
+    #: kind; tilted frames gave mostly false detections. Skipped frames still go to
+    #: the photogrammetry and can be annotated by hand. One value for every
+    #: project, on purpose. Frames without the tag are not skipped (see
+    #: `app.services.camera_pitch`).
+    FACADE_PITCH_TOLERANCE_DEG: float = 10.0
 
     # ------------------------------------------------ photogrammetry (NodeODM)
     NODEODM_ENABLED: bool = True
@@ -167,6 +192,41 @@ class Settings(BaseSettings):
     #: NodeODM asset name for the textured mesh inside the downloaded output.
     NODEODM_MESH_FILENAME: str = "odm_textured_model_geo.obj"
 
+    # ------------------------------------------- 3D mesh trimming (worker)
+    # ODM reconstructs the whole site, not just the building: the road, the lawn
+    # and the neighbour's fence all come back as part of the same mesh, and the
+    # viewer then spends most of its pixels on them. The worker cuts the mesh
+    # down to the building geometrically before storing it (see
+    # `app/services/mesh_trim.py`), keeping the coordinates untouched so the
+    # projected defects keep landing where they were projected.
+    #:
+    #: Off by default: the reconstruction is stored exactly as ODM produced it.
+    #: Turn it on for a site whose surroundings dominate the model, and check the
+    #: result with `python -m app.cli trim-models --dry-run` first.
+    MESH_TRIM_ENABLED: bool = False
+    #: Share of the lowest vertices the terrain plane is fitted through.
+    MESH_TRIM_TERRAIN_PERCENTILE: float = 20.0
+    #: Faces this close to the terrain are the ground itself.
+    MESH_TRIM_GROUND_CLEARANCE_M: float = 0.3
+    #: Height above the terrain that only walls and roofs reach - what the
+    #: building is recognised by. Two metres clears kerbs, cars and low walls.
+    MESH_TRIM_WALL_HEIGHT_M: float = 2.0
+    #: Room kept around the building's footprint, in metres.
+    MESH_TRIM_FOOTPRINT_MARGIN_M: float = 2.0
+    #: Clusters of standing geometry smaller than this share of the biggest one
+    #: are the site (trees, fences, the next building). `0` keeps them all.
+    MESH_TRIM_MIN_REGION_SHARE: float = 0.25
+    #: Optional roof cut measured from the terrain; `None` keeps everything above
+    #: the building (poles, cranes, masts).
+    MESH_TRIM_ROOF_HEIGHT_M: float | None = None
+    #: Refuse a cut that keeps less than this share of the faces: a result that
+    #: small means the thresholds suit another site, and a finished
+    #: reconstruction is worth more than a clean one.
+    MESH_TRIM_MIN_KEEP_RATIO: float = 0.1
+    #: Keep ODM's untouched GLB next to the trimmed one (`<name>.original.glb`),
+    #: so a cut that turned out too aggressive can be redone without a rebuild.
+    MESH_TRIM_KEEP_ORIGINAL: bool = True
+
     # ------------------------------------------------- pipeline recovery
     #: A run claims a frame by flipping it to `processing`, and a worker that
     #: dies mid-run (the OOM killer, a `docker compose restart`, a hard stop)
@@ -181,6 +241,13 @@ class Settings(BaseSettings):
     #: after the first. Reclaiming a frame that is genuinely being analysed would
     #: have two runs store results for it.
     PROCESSING_STALE_AFTER_SECONDS: int = 30 * 60
+    #: A 3D build with no sign of life for this long is treated as failed, and a
+    #: new one may be started. The worker writes a heartbeat at least once a
+    #: minute while NodeODM runs, so silence this long means the worker died
+    #: (or the task was lost) rather than that ODM is slow. Generous on purpose:
+    #: handing hundreds of frames to NodeODM and fetching the finished mesh both
+    #: run without progress callbacks, and they can take several minutes.
+    MODEL3D_STALE_AFTER_SECONDS: int = 30 * 60
 
     # ------------------------------------------------------------ bulk upload
     # Bounds on a single multipart upload request. A UAV sortie produces
@@ -188,10 +255,9 @@ class Settings(BaseSettings):
     # an unbounded request is a cheap denial-of-service.
     UPLOAD_MAX_FILES_PER_REQUEST: int = 100
     UPLOAD_MAX_FILE_BYTES: int = 25 * 1024 * 1024  # 25 MiB
-    #: A reconstructed mesh is one object per project rather than hundreds, and a
-    #: textured building can run to tens of megabytes, so it gets its own ceiling
-    #: instead of the per-frame one - which would reject a perfectly good model.
-    UPLOAD_MAX_MODEL_BYTES: int = 256 * 1024 * 1024  # 256 MiB
+    #: A profile photo is drawn at 256 px at most; a drone frame's 25 MiB budget
+    #: would only let a phone's full-size original through for nothing.
+    AVATAR_MAX_FILE_BYTES: int = 5 * 1024 * 1024  # 5 MiB
 
     # ------------------------------------------------------------ validators
     @field_validator("BACKEND_CORS_ORIGINS", "S3_CORS_ALLOWED_ORIGINS", mode="before")

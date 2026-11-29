@@ -11,6 +11,7 @@
  * swap this file for an axios instance then, keeping the same exported surface.
  */
 
+import { i18n } from '@/i18n'
 import type { Page, PaginationQuery } from '@/types/api'
 
 /** Base URL of the REST API, without a trailing slash. */
@@ -78,16 +79,87 @@ export class ApiError extends Error {
    * last string element is the field the user can actually fix.
    */
   get fieldErrors(): Record<string, string> {
-    if (!Array.isArray(this.detail)) return {}
     const errors: Record<string, string> = {}
-    for (const item of this.detail) {
+    for (const item of validationItems(this.detail)) {
       if (typeof item !== 'object' || item === null) continue
-      const { loc, msg } = item as { loc?: unknown; msg?: unknown }
-      if (!Array.isArray(loc) || typeof msg !== 'string') continue
-      const field = [...loc].reverse().find((part) => typeof part === 'string')
-      if (typeof field === 'string' && field !== 'body') errors[field] = msg
+      const field = validationField(item as ValidationItem)
+      if (field !== null && field !== 'body') errors[field] = describeValidationItem(item as ValidationItem)
     }
     return errors
+  }
+}
+
+/** One FastAPI/Pydantic 422 item: `{ type, loc, msg, ctx }`. */
+interface ValidationItem {
+  type?: unknown
+  loc?: unknown
+  msg?: unknown
+  ctx?: unknown
+}
+
+/**
+ * The 422 items of an error body. `ApiError.detail` holds the parsed body as
+ * received (`{"detail": [...]}`), and older callers passed the list itself, so
+ * both shapes are read.
+ */
+function validationItems(detail: unknown): ValidationItem[] {
+  const list =
+    typeof detail === 'object' && detail !== null && !Array.isArray(detail) && 'detail' in detail
+      ? (detail as { detail: unknown }).detail
+      : detail
+  return Array.isArray(list)
+    ? (list.filter((item) => typeof item === 'object' && item !== null) as ValidationItem[])
+    : []
+}
+
+/** The field a 422 item is about: the last string in its location. */
+function validationField(item: ValidationItem): string | null {
+  if (!Array.isArray(item.loc)) return null
+  const field = [...item.loc].reverse().find((part) => typeof part === 'string')
+  return typeof field === 'string' ? field : null
+}
+
+/**
+ * One validation error as a sentence in the interface language.
+ *
+ * Chosen by the error's `type` - stable and language-free, unlike Pydantic's
+ * English `msg` - with the limits from `ctx` filled in. A `value_error` comes
+ * from our own validators, so it is told apart by the field it is about. Any
+ * type the catalogue does not know reads as the general sentence.
+ */
+export function describeValidationItem(item: ValidationItem): string {
+  const { t } = i18n.global
+  const type = typeof item.type === 'string' ? item.type : ''
+  const ctx = (typeof item.ctx === 'object' && item.ctx !== null ? item.ctx : {}) as Record<string, unknown>
+  const field = validationField(item)
+  switch (type) {
+    case 'missing':
+      return t('errors.validation.missing')
+    case 'string_too_long':
+      return t('errors.validation.string_too_long', { max: ctx.max_length ?? '' })
+    case 'string_too_short':
+      return t('errors.validation.string_too_short', { min: ctx.min_length ?? '' })
+    case 'int_parsing':
+    case 'int_type':
+    case 'float_parsing':
+    case 'float_type':
+      return t('errors.validation.number')
+    case 'greater_than':
+    case 'greater_than_equal':
+    case 'less_than':
+    case 'less_than_equal':
+      return t('errors.validation.range')
+    case 'extra_forbidden':
+      return t('errors.validation.extra_forbidden')
+    case 'current_password_incorrect':
+    case 'password_unchanged':
+      return t(`errors.validation.${type}`)
+    case 'value_error':
+      if (field === 'email') return t('errors.validation.email')
+      if (field === 'phone_number') return t('errors.validation.phone')
+      return t('errors.validation.generic')
+    default:
+      return t('errors.validation.generic')
   }
 }
 
@@ -98,10 +170,45 @@ export class ApiError extends Error {
  * its message is preferred over the generic `Error.message` a transport failure
  * produces. Shared by the store and, later, by form components.
  */
+/**
+ * Statuses whose server message names *what* went wrong - the file that was too
+ * large or not an image, the field that failed validation, the name already
+ * taken. There the translated sentence is followed by the server's detail, the
+ * one part a generic sentence cannot say; everywhere else it is left out.
+ */
+const DETAILED_STATUSES = new Set([409, 413, 415, 422])
+
+/**
+ * A failure as a sentence in the interface language.
+ *
+ * The API words its errors in English (`"Project … was not found."`), and they
+ * used to be shown verbatim in the middle of a Ukrainian screen. The status code
+ * is the part of the answer that is stable and language-free, so the sentence
+ * is chosen by it from the catalogue (`errors.*`). The alternative - error codes
+ * in every API response - would touch every endpoint for the same result.
+ */
 export function describeApiError(cause: unknown): string {
-  if (cause instanceof ApiError) return cause.message
-  if (cause instanceof Error) return cause.message
-  return 'Unexpected error. Please try again.'
+  const { t, te } = i18n.global
+  if (cause instanceof ApiError) {
+    if (cause.status === 0) return t('errors.network')
+    // A 422 is said field by field in the interface language; the server's
+    // English message is not shown (an unknown error reads as the general one).
+    if (cause.status === 422) {
+      const items = validationItems(cause.detail)
+      const sentences = [...new Set(items.map((item) => describeValidationItem(item)))]
+      return sentences.length ? sentences.join(' ') : t('errors.validation.generic')
+    }
+    const key = `errors.${cause.status}`
+    const sentence = te(key)
+      ? t(key)
+      : cause.status >= 500
+        ? t('errors.500')
+        : t('errors.generic')
+    return DETAILED_STATUSES.has(cause.status) && cause.message
+      ? `${sentence} ${t('errors.details', { details: cause.message })}`
+      : sentence
+  }
+  return t('errors.generic')
 }
 
 // ------------------------------------------------------------------- session
@@ -218,6 +325,52 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
   }
 
   return responseBody as T
+}
+
+/**
+ * Perform a request and return the body as a `Blob`.
+ *
+ * The server-generated PDF is the one response that is not JSON: it has to be
+ * downloaded with the bearer token attached, which rules out handing its URL to
+ * an `<a href>`. Errors take exactly the same shape as `apiRequest`'s, so a
+ * caller handles a failed download the way it handles every other failure.
+ */
+export async function apiRequestBlob(
+  path: string,
+  { query, accept = 'application/pdf', method = 'GET', body, signal }: {
+    query?: Record<string, QueryValue>
+    accept?: string
+    method?: 'GET' | 'POST'
+    /** Sent as JSON. */
+    body?: unknown
+    signal?: AbortSignal
+  } = {},
+): Promise<Blob> {
+  const headers: Record<string, string> = { Accept: accept }
+  const tokenAttached = accessToken !== null
+  if (tokenAttached) headers.Authorization = `Bearer ${accessToken}`
+  if (body !== undefined) headers['Content-Type'] = 'application/json'
+
+  let response: Response
+  try {
+    response = await fetch(buildUrl(path, query), {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal,
+    })
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') throw error
+    throw new ApiError(0, 'Could not reach the server. Check your connection and try again.', error)
+  }
+
+  if (!response.ok) {
+    if (response.status === 401 && tokenAttached) unauthorizedHandler?.()
+    const responseBody = await readBody(response)
+    throw new ApiError(response.status, messageFrom(response.status, responseBody), responseBody)
+  }
+
+  return response.blob()
 }
 
 /**

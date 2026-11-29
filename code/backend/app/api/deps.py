@@ -11,12 +11,14 @@ from sqlalchemy.orm import Session
 
 from app.core.exceptions import AuthenticationError, PermissionDeniedError
 from app.core.security import decode_access_token
+from app.core.storage import get_image_storage, get_model_storage
 from app.db.database import get_db
 from app.db.models import User, UserRole
 from app.services.defect import DefectService
 from app.services.image import ImageService
 from app.services.model3d import Model3DService
 from app.services.project import ProjectService
+from app.services.report import ReportService
 from app.services.user import UserService
 
 # --------------------------------------------------------------------- session
@@ -30,27 +32,58 @@ def get_user_service(session: DbSession) -> UserService:
     return UserService(session)
 
 
+def get_user_photo_service(session: DbSession) -> UserService:
+    """The avatar endpoints need object storage; login and administration do not."""
+    return UserService(session, get_image_storage())
+
+
+# Storage handles are built here, the single place where the HTTP edge wires
+# infrastructure into services. Services only receive them through __init__.
 def get_project_service(session: DbSession) -> ProjectService:
-    return ProjectService(session)
+    return ProjectService(session, get_image_storage())
 
 
 def get_image_service(session: DbSession) -> ImageService:
-    return ImageService(session)
+    return ImageService(session, get_image_storage())
 
 
 def get_defect_service(session: DbSession) -> DefectService:
-    return DefectService(session)
+    return DefectService(session, get_image_storage())
 
 
-def get_model3d_service(session: DbSession) -> Model3DService:
-    return Model3DService(session)
+def get_model3d_service(
+    session: DbSession,
+    defect_service: Annotated[DefectService, Depends(get_defect_service)],
+) -> Model3DService:
+    # The 3D page shows a source frame on click, so this service signs frame
+    # URLs through the defect reader instead of owning a second copy of that
+    # contract.
+    return Model3DService(session, get_model_storage(), defect_service)
+
+
+def get_report_service(
+    project_service: Annotated[ProjectService, Depends(get_project_service)],
+    model3d_service: Annotated[Model3DService, Depends(get_model3d_service)],
+) -> ReportService:
+    # The report reads frames from the images bucket, signs the mesh from the
+    # models bucket (the page shows the building itself), and takes both halves
+    # of the project screen from the services that already own them - it adds no
+    # query of its own.
+    return ReportService(
+        get_image_storage(),
+        get_model_storage(),
+        project_service,
+        model3d_service,
+    )
 
 
 UserServiceDep = Annotated[UserService, Depends(get_user_service)]
+UserPhotoServiceDep = Annotated[UserService, Depends(get_user_photo_service)]
 ProjectServiceDep = Annotated[ProjectService, Depends(get_project_service)]
 ImageServiceDep = Annotated[ImageService, Depends(get_image_service)]
 DefectServiceDep = Annotated[DefectService, Depends(get_defect_service)]
 Model3DServiceDep = Annotated[Model3DService, Depends(get_model3d_service)]
+ReportServiceDep = Annotated[ReportService, Depends(get_report_service)]
 
 
 # ------------------------------------------------------------------ pagination
@@ -112,6 +145,16 @@ def get_current_user(
         # valid for up to JWT_ACCESS_TOKEN_EXPIRE_MINUTES. Checked here (rather
         # than as a separate guard on each router) so no endpoint can forget it.
         raise AuthenticationError("This account has been deactivated.")
+
+    changed = user.password_changed_at
+    if changed is not None:
+        # A password change ends every session opened with the old password.
+        # `iat` is whole seconds, so the change is compared at that precision:
+        # a token issued in the same second (the fresh login the profile page
+        # makes right after saving) stays valid.
+        issued = payload.get("iat")
+        if not isinstance(issued, (int, float)) or int(issued) < int(changed.timestamp()):
+            raise AuthenticationError("The password was changed; sign in again.")
     return user
 
 

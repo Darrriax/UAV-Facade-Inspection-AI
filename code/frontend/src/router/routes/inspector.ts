@@ -80,8 +80,31 @@ export const inspectorRoutes: RouteRecordRaw[] = [
         component: () => import('@/views/inspector/DashboardView.vue'),
         meta: {
           role: 'inspector',
-          title: 'My projects',
+          titleKey: 'pageTitles.myProjects',
         },
+      },
+
+      {
+        /**
+         * The profile: personal details and password on one page, inside the
+         * shell - it used to sit outside it and had no header or footer at all.
+         *
+         * The old `/profile/general` and `/profile/security` tabs stay as
+         * redirects: both URLs were linkable, and neither is a separate screen
+         * any more.
+         */
+        path: 'profile',
+        name: ROUTE_NAMES.profile,
+        component: () => import('@/views/profile/ProfileView.vue'),
+        meta: { titleKey: 'pageTitles.profile' },
+      },
+      {
+        path: 'profile/general',
+        redirect: { name: ROUTE_NAMES.profile },
+      },
+      {
+        path: 'profile/security',
+        redirect: { name: ROUTE_NAMES.profile },
       },
 
       {
@@ -97,7 +120,7 @@ export const inspectorRoutes: RouteRecordRaw[] = [
         redirect: { name: ROUTE_NAMES.projectNew },
         meta: {
           role: 'inspector',
-          title: 'New project',
+          titleKey: 'pageTitles.newProject',
         },
         children: [
           {
@@ -106,7 +129,7 @@ export const inspectorRoutes: RouteRecordRaw[] = [
             path: 'new',
             name: ROUTE_NAMES.projectNew,
             component: () => import('@/views/inspector/wizard/Step1Info.vue'),
-            meta: { title: 'New project' },
+            meta: { titleKey: 'pageTitles.newProject' },
           },
           {
             // Step 2: the UAV frames.
@@ -114,7 +137,7 @@ export const inspectorRoutes: RouteRecordRaw[] = [
             name: ROUTE_NAMES.projectPhotos,
             component: () => import('@/views/inspector/wizard/Step2Upload.vue'),
             props: true,
-            meta: { title: 'Upload photos' },
+            meta: { titleKey: 'pageTitles.uploadPhotos' },
           },
           {
             // Step 3: YOLO + 3D progress.
@@ -122,7 +145,7 @@ export const inspectorRoutes: RouteRecordRaw[] = [
             name: ROUTE_NAMES.projectProgress,
             component: () => import('@/views/inspector/wizard/Step3Progress.vue'),
             props: true,
-            meta: { title: 'Processing status' },
+            meta: { titleKey: 'pageTitles.processingStatus' },
           },
         ],
       },
@@ -159,7 +182,7 @@ export const inspectorRoutes: RouteRecordRaw[] = [
         component: () => import('@/views/inspector/WorkspaceView.vue'),
         meta: {
           role: ['inspector', 'admin'],
-          title: 'Workspace',
+          titleKey: 'pageTitles.workspace',
           fullBleed: true,
         },
       },
@@ -178,44 +201,28 @@ export const inspectorRoutes: RouteRecordRaw[] = [
         component: () => import('@/views/inspector/Model3DView.vue'),
         meta: {
           role: ['inspector', 'admin'],
-          title: '3D model',
+          titleKey: 'pageTitles.model3d',
           fullBleed: true,
         },
       },
-    ],
-  },
 
-  {
-    /**
-     * Profile.
-     *
-     * Deliberately outside the shell for now, so an Admin (who has a profile
-     * but not the Inspector navigation) is not shown the Inspector chrome.
-     * Fold it into a shared shell when the Admin layout lands.
-     */
-    path: '/profile',
-    name: ROUTE_NAMES.profile,
-    component: placeholder('ProfileLayoutView', { nest: true }),
-    // On the parent, so `{ name: 'profile' }` opens the general tab instead of
-    // an empty layout - see the note on `projects.detail`.
-    redirect: { name: ROUTE_NAMES.profileGeneral },
-    meta: {
-      // No `role`: an Admin has a profile too. `requiresAuth` alone is enough.
-      requiresAuth: true,
-      title: 'Profile',
-    },
-    children: [
       {
-        path: 'general',
-        name: ROUTE_NAMES.profileGeneral,
-        component: placeholder('ProfileGeneralView'),
-        meta: { title: 'Profile' },
-      },
-      {
-        path: 'security',
-        name: ROUTE_NAMES.profileSecurity,
-        component: placeholder('ProfileSecurityView'),
-        meta: { title: 'Password & security' },
+        /**
+         * The inspection report: the third view of one project, after the 2D
+         * reviewer and the reconstruction.
+         *
+         * It is a document rather than a tool, so it keeps the shell's centred
+         * column (no `fullBleed`): a page that is going to be printed reads
+         * best at the width of a page, and the download button belongs beside
+         * its own title instead of on the far edge of the viewport.
+         */
+        path: 'projects/:projectId/report',
+        name: ROUTE_NAMES.projectReport,
+        component: () => import('@/views/inspector/ReportView.vue'),
+        meta: {
+          role: ['inspector', 'admin'],
+          titleKey: 'pageTitles.report',
+        },
       },
     ],
   },

@@ -26,7 +26,7 @@ from typing import Any
 
 from app.core.config import settings
 from app.core.exceptions import StorageError
-from app.core.storage import StorageBackend, get_model_storage
+from app.core.storage import StorageBackend
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +40,13 @@ MESH_SIDECAR_SUFFIXES: tuple[str, ...] = (".obj", ".mtl", ".png", ".jpg", ".jpeg
 #: for - so it is only ever used as a last resort, and with a warning.
 MESH_3D_STAGE = "odm_texturing"
 MESH_25D_STAGE = "odm_texturing_25d"
+
+#: The two OpenSfM files that make 3D masks exact, stored next to the model.
+#: ``run_opensfm`` moves the georeferenced reconstruction over
+#: ``reconstruction.json`` (keeping the topocentric one as
+#: ``reconstruction.topocentric.json``); ``camera_models.json`` holds the
+#: intrinsics.
+RECONSTRUCTION_FILES: tuple[str, ...] = ("camera_models.json", "reconstruction.json")
 
 
 class PhotogrammetryError(Exception):
@@ -59,11 +66,11 @@ class PhotogrammetryService:
 
     def __init__(
         self,
-        storage: StorageBackend | None = None,
+        storage: StorageBackend,
         *,
         node: Any | None = None,
     ) -> None:
-        self.storage = storage if storage is not None else get_model_storage()
+        self.storage = storage
         # Injectable so the client logic can be tested without a live server.
         self._node = node
         # Why the last ``reconstruct`` returned no mesh, so the worker can show
@@ -221,7 +228,7 @@ class PhotogrammetryService:
         self._remove_task(task)
 
         try:
-            return self._upload_mesh(project_id, output_dir)
+            key = self._upload_mesh(project_id, output_dir)
         except StorageError as exc:
             logger.error("Could not store the 3D model for project %s: %s", project_id, exc)
             self.last_error = f"The model could not be stored: {exc}"
@@ -236,6 +243,12 @@ class PhotogrammetryService:
             logger.exception("Unexpected failure while storing the 3D model for %s", project_id)
             self.last_error = f"Storing the 3D model failed: {exc}"
             return None
+
+        # The mesh alone cannot say where a photo pixel lands on it: that needs
+        # the poses the reconstruction solved. They are stored next to the model
+        # so 3D masks use them instead of the per-frame EXIF estimate.
+        self._upload_reconstruction(project_id, output_dir)
+        return key
 
     # ------------------------------------------------------------------ stages
     def _wait_for_completion(
@@ -269,8 +282,12 @@ class PhotogrammetryService:
                     last_progress,
                     getattr(info, "status", "?"),
                 )
-                if on_progress is not None:
-                    on_progress(last_progress)
+            # Called on *every* poll, not only on a change: ODM holds one
+            # percentage for many minutes, and the call doubles as the build's
+            # heartbeat (``MODEL3D_STALE_AFTER_SECONDS``). The receiver throttles
+            # its own database writes.
+            if progress is not None and on_progress is not None:
+                on_progress(int(progress))
             if should_stop is not None and should_stop():
                 logger.info("Project %s: stop requested; cancelling the reconstruction", project_id)
                 self._cancel(task, project_id)
@@ -335,6 +352,19 @@ class PhotogrammetryService:
 
         prefix = f"projects/{project_id}/3d"
 
+        # Cut the site off before anything is stored. ODM reconstructs every
+        # surface it saw, so the building arrives embedded in its road and lawn.
+        trimmed = self._trim_asset(asset) if settings.MESH_TRIM_ENABLED else None
+        if trimmed is not None:
+            key = f"{prefix}/{trimmed.name}"
+            self._upload_file(trimmed, key, "model/gltf-binary")
+            if settings.MESH_TRIM_KEEP_ORIGINAL and asset.suffix.lower() == ".glb":
+                # A single file, so the copy stays usable as-is. An OBJ copy would
+                # be an .mtl and a texture away from opening, so it is not kept.
+                self._keep_original(asset, f"{prefix}/{asset.stem}.original{asset.suffix.lower()}")
+            logger.info("Uploaded trimmed 3D model for project %s: %s", project_id, key)
+            return key
+
         # ODM's own GLB: no conversion needed, so ``NODEODM_EXPORT_GLB`` does not
         # apply - it only governs converting an OBJ ourselves.
         if asset.suffix.lower() == ".glb":
@@ -361,9 +391,89 @@ class PhotogrammetryService:
         logger.debug("3D model sidecars uploaded: %s", uploaded)
         return mesh_key
 
+    def _upload_reconstruction(self, project_id: Any, output_dir: Path) -> None:
+        """Keep OpenSfM's solved cameras next to the model. Never raises.
+
+        ``reconstruction.json`` holds every shot after bundle adjustment, in the
+        same frame as the exported mesh: ``export_geocoords`` subtracts the UTM
+        offsets that the GLB's ``CESIUM_RTC`` centre repeats.
+        ``camera_models.json`` holds the intrinsics. Projecting a mask with
+        those poses reproduces the geometry the mesh was built from, while EXIF
+        GPS and gimbal angles are per-frame estimates that can be a metre off -
+        which is what shifts a mask along a facade.
+
+        A missing file only costs that accuracy, never the model, so it is
+        logged and skipped. Nothing is stored when ODM did not georeference the
+        reconstruction: those poses would be in a different frame than the mesh,
+        and a wrong frame is worse than the EXIF fallback.
+        """
+        opensfm = output_dir / "opensfm"
+        prefix = f"projects/{project_id}/3d"
+        if not (opensfm / "reconstruction.topocentric.json").is_file():
+            logger.warning(
+                "NodeODM output for project %s is not georeferenced; not storing camera poses",
+                project_id,
+            )
+            return
+
+        # Cameras first: a reconstruction without intrinsics is unusable, and
+        # the mapping treats that pair as an error rather than a silent fallback.
+        for name in RECONSTRUCTION_FILES:
+            path = opensfm / name
+            if not path.is_file():
+                logger.warning(
+                    "NodeODM output for project %s has no opensfm/%s; 3D masks will use "
+                    "EXIF poses",
+                    project_id,
+                    name,
+                )
+                return
+            try:
+                self._upload_file(path, f"{prefix}/{name}", "application/json")
+            except Exception:  # noqa: BLE001 - the model is already stored
+                logger.warning(
+                    "Could not store opensfm/%s for project %s", name, project_id, exc_info=True
+                )
+                return
+            logger.info("Stored opensfm/%s for project %s", name, project_id)
+
     def _upload_file(self, path: Path, key: str, content_type: str) -> None:
         with path.open("rb") as handle:
             self.storage.upload_stream(handle, key, content_type)
+
+    @staticmethod
+    def _trim_asset(asset: Path) -> Path | None:
+        """Cut the reconstruction down to the building, or ``None``.
+
+        Returning ``None`` is the contract, exactly as in :meth:`_to_glb`: this
+        runs after a reconstruction that may have taken tens of minutes, and a
+        site whose thresholds do not suit the cut must still end up with the mesh
+        ODM produced. The thresholds live in the environment
+        (``MESH_TRIM_*``), so a deployment can loosen them without a code change.
+        """
+        try:
+            from app.services.mesh_trim import MeshTrimError, TrimOptions, trim_file
+
+            target = asset.with_name(f"{Path(settings.NODEODM_MESH_FILENAME).stem}.trimmed.glb")
+            stats = trim_file(asset, target, TrimOptions.from_settings())
+        except Exception as exc:  # noqa: BLE001 - any failure means "keep the model"
+            logger.warning(
+                "Could not trim %s (%s); storing it as ODM produced it",
+                asset.name,
+                exc,
+            )
+            return None
+        logger.info("Trimmed %s: %s", asset.name, stats.describe())
+        return target
+
+    def _keep_original(self, asset: Path, key: str) -> None:
+        """Store ODM's untouched mesh next to the trimmed one. Never raises."""
+        try:
+            self._upload_file(asset, key, "model/gltf-binary")
+        except Exception:  # noqa: BLE001 - the trimmed model is the one that matters
+            logger.warning("Could not store the untrimmed copy of %s", asset.name, exc_info=True)
+            return
+        logger.info("Kept the untrimmed reconstruction at %s", key)
 
     @staticmethod
     def _to_glb(mesh: Path) -> Path | None:

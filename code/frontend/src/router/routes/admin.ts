@@ -19,7 +19,7 @@ export const adminRoutes: RouteRecordRaw[] = [
   {
     path: '/admin',
     name: ROUTE_NAMES.admin,
-    component: placeholder('AdminLayoutView', { nest: true }),
+    component: () => import('@/layouts/AdminLayout.vue'),
     // The inspector list is the Admin landing screen, so `/admin` and the
     // role-based redirect from `/` both end up here. Declared on the parent so
     // it also fires for `{ name: 'admin' }` - see the note in inspector.ts.
@@ -27,35 +27,35 @@ export const adminRoutes: RouteRecordRaw[] = [
     meta: {
       requiresAuth: true,
       role: 'admin',
-      title: 'Administration',
+      titleKey: 'pageTitles.administration',
     },
     children: [
       {
         path: 'inspectors',
         name: ROUTE_NAMES.adminInspectors,
-        component: placeholder('AdminInspectorListView'),
-        meta: { title: 'Inspectors' },
+        component: () => import('@/views/admin/AdminInspectorsView.vue'),
+        meta: { titleKey: 'pageTitles.inspectors' },
       },
       {
         path: 'inspectors/new',
         name: ROUTE_NAMES.adminInspectorNew,
-        component: placeholder('AdminInspectorCreateView'),
-        meta: { title: 'New inspector' },
+        component: () => import('@/views/admin/AdminInspectorCreateView.vue'),
+        meta: { titleKey: 'pageTitles.newInspector' },
       },
       {
         // Declared after `inspectors/new` on purpose: the static segment has to
         // be matched first, or `new` would be read as a user id.
         path: 'inspectors/:userId',
         name: ROUTE_NAMES.adminInspectorDetail,
-        component: placeholder('AdminInspectorDetailView'),
+        component: () => import('@/views/admin/AdminInspectorsView.vue'),
         props: true,
-        meta: { title: 'Inspector' },
+        meta: { titleKey: 'pageTitles.inspector' },
       },
       {
         path: 'projects',
         name: ROUTE_NAMES.adminProjects,
         component: placeholder('AdminProjectListView'),
-        meta: { title: 'All projects' },
+        meta: { titleKey: 'pageTitles.allProjects' },
       },
     ],
   },

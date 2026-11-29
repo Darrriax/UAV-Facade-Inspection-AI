@@ -1,10 +1,10 @@
 <!doctype html>
-<html lang="en" class="h-full">
+<html lang="uk" class="h-full">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="description" content="Automated building facade inspection system" />
-    <title>Facade Inspection</title>
+    <meta name="description" content="SkyInspect: інспекція фасадів будівель за знімками з БПЛА" />
+    <title>SkyInspect</title>
     <!--
       The application's stylesheet, linked rather than imported from `main.ts`.
       As a module import it was fetched only after the entry chunk had been
@@ -92,35 +92,32 @@
     <div id="app" class="h-full">
       <div id="boot" role="status">
         <span class="ring" aria-hidden="true"></span>
-        <p class="name" data-boot="name">Facade Inspection</p>
-        <p class="hint" data-boot="hint">Starting the application…</p>
+        <p class="name" data-boot="name">SkyInspect</p>
+        <p class="hint" data-boot="hint">Запускаємо застосунок…</p>
       </div>
     </div>
     <script>
       /*
         The boot screen speaks the reader's language. It cannot use the i18n
         catalogues - they arrive with the bundle this screen exists to wait for -
-        so it reads the same two facts `i18n/index.ts` does, from the same
-        storage key, and says the same two sentences.
+        so it applies the same rule `i18n/index.ts` does: the stored choice,
+        else Ukrainian. The markup above is already Ukrainian, so only a stored
+        English choice changes anything, and only the hint: the name is a brand,
+        the same in every language. It is the `app.name` message and must be kept
+        in step with it by hand.
       */
       ;(function localiseBoot() {
         var locale = null
         try {
           locale = window.localStorage.getItem('facade.ui.locale')
         } catch (error) {
-          /* Storage blocked (private mode): fall through to the browser's tag. */
+          /* Storage blocked (private mode): stay on the Ukrainian default. */
         }
-        if (locale !== 'uk' && locale !== 'en') {
-          var tags = navigator.languages || [navigator.language || '']
-          locale = String(tags[0] || '').toLowerCase().indexOf('uk') === 0 ? 'uk' : 'en'
-        }
-        if (locale !== 'uk') return
+        if (locale !== 'en') return
 
-        document.documentElement.lang = 'uk'
-        var name = document.querySelector('[data-boot="name"]')
+        document.documentElement.lang = 'en'
         var hint = document.querySelector('[data-boot="hint"]')
-        if (name) name.textContent = 'Інспекція фасадів'
-        if (hint) hint.textContent = 'Запускаємо застосунок…'
+        if (hint) hint.textContent = 'Starting the application…'
       })()
     </script>
     <script type="module" src="/src/main.ts"></script>

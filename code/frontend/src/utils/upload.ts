@@ -371,6 +371,22 @@ export function isSystemNoise(file: File): boolean {
   return base.startsWith('._') || base.startsWith('~$') || SYSTEM_FILENAMES.has(base)
 }
 
+/** Sidecar files a DJI drone writes next to each photo or video. */
+const DJI_SIDECAR_EXTENSIONS = new Set(['.srt', '.lrf'])
+
+/**
+ * `.SRT` flight logs and `.LRF` low-resolution videos from a DJI card.
+ *
+ * Not frames and not needed (the photo's own metadata carries GPS and gimbal
+ * angles), but a normal part of a card folder - so they are skipped quietly
+ * rather than reported as files the user got wrong.
+ */
+export function isDjiSidecar(file: File): boolean {
+  const name = String(file.name ?? '')
+  const dot = name.lastIndexOf('.')
+  return dot !== -1 && DJI_SIDECAR_EXTENSIONS.has(name.slice(dot).toLowerCase())
+}
+
 /** Re-exported so the view validates exactly what the API accepts. */
 export const ACCEPTED_TYPES = ACCEPTED_IMAGE_TYPES
 export const MAX_BYTES_PER_FILE = MAX_FILE_BYTES

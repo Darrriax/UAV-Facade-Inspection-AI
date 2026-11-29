@@ -13,6 +13,8 @@
 
 export const ICONS = {
   plus: ['M12 5v14', 'M5 12h14'],
+  // Four corners opening outwards: "show this bigger".
+  expand: ['M9 4H4v5', 'M15 4h5v5', 'M9 20H4v-5', 'M15 20h5v-5'],
   menu: ['M4 7h16', 'M4 12h16', 'M4 17h16'],
   close: ['M6 6l12 12', 'M18 6L6 18'],
   grid: ['M4 4h6.5v6.5H4z', 'M13.5 4H20v6.5h-6.5z', 'M4 13.5h6.5V20H4z', 'M13.5 13.5H20V20h-6.5z'],
@@ -82,6 +84,14 @@ export const ICONS = {
     'M7 20.5l-3.8-3.8a2.5 2.5 0 0 1 0-3.5l9.2-9.2a2.5 2.5 0 0 1 3.5 0l5.6 5.6a2.5 2.5 0 0 1 0 3.5l-8.4 8.4z',
     'M5.5 11.5l8 8',
   ],
+  // A document with lines: the inspection report.
+  report: [
+    'M6 3.5h7.5L19 9v11.5H6z',
+    'M13.5 3.5V9H19',
+    'M9 12.5h6',
+    'M9 16h6',
+  ],
+  download: ['M12 4.5V16', 'M7.5 11.5L12 16l4.5-4.5', 'M4.5 19.5h15'],
   arrowRight: ['M4.5 12h15', 'M13.5 6l6 6-6 6'],
   arrowLeft: ['M19.5 12h-15', 'M10.5 6l-6 6 6 6'],
   check: ['M5 12.5l4.5 4.5L19 7'],
@@ -89,6 +99,11 @@ export const ICONS = {
   // "carry on", which is exactly what the two buttons on the progress screen do.
   pause: ['M9.5 5v14', 'M14.5 5v14'],
   play: ['M7.5 5l11 7-11 7z'],
+  // Undo/redo: a hooked arrow turning back, and its mirror image.
+  undo: ['M9 14.5L4.5 10 9 5.5', 'M4.5 10h10a5 5 0 0 1 0 10h-3'],
+  redo: ['M15 14.5l4.5-4.5L15 5.5', 'M19.5 10h-10a5 5 0 0 0 0 10h3'],
+  zoomIn: ['M10.5 3.5a7 7 0 1 0 0 14 7 7 0 0 0 0-14z', 'M20.5 20.5l-5-5', 'M10.5 7.5v6', 'M7.5 10.5h6'],
+  zoomOut: ['M10.5 3.5a7 7 0 1 0 0 14 7 7 0 0 0 0-14z', 'M20.5 20.5l-5-5', 'M7.5 10.5h6'],
   user: [
     'M12 4.5a3.75 3.75 0 1 0 0 7.5 3.75 3.75 0 0 0 0-7.5z',
     'M4.5 20.5a7.5 7.5 0 0 1 15 0',

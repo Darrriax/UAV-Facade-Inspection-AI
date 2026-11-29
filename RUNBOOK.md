@@ -138,7 +138,10 @@ cp yolov9c_cubit_e136_best.pt code/backend/model/best.pt
 docker compose restart worker          # if the worker had already loaded a model
 ```
 
-Without the file, the pipeline still runs end to end but the worker logs
+Without the file, analysed frames end up **failed** ("model unavailable"):
+`YOLO_ALLOW_SYNTHETIC_FALLBACK` is `false` by default. Set it to `true` in `.env`
+to develop the UI without weights; the pipeline then runs end to end and the
+worker logs
 
 ```text
 YOLO weights unavailable (weights are not a readable file at '/app/model/best.pt')
@@ -146,7 +149,9 @@ YOLO weights unavailable (weights are not a readable file at '/app/model/best.pt
 ```
 
 Synthetic rows exist so the UI can be developed against something. They are
-**not** model output - never measure accuracy on them.
+**not** model output - never measure accuracy on them. Each such frame is
+flagged (`inspection_images.is_synthetic`) and the progress screen and the
+workspace show a red "demo mode" banner.
 
 ### The CUBIT-InSeg weights
 
@@ -251,7 +256,7 @@ update the `node_modules` volume it keeps to itself.
 | The 3D step never finishes | NodeODM needs overlapping frames (≥ `NODEODM_MIN_IMAGES`, default 3) and is slow even on the reduced profile - tens of minutes for a real sortie. Watch `docker compose logs -f worker` (it prints NodeODM progress) and <http://localhost:3000/info>. The 2D results are independent of it. |
 | 3D step fails with `could not process this dataset` | ODM matched too few features: it needs more, better-overlapping frames, or a higher `NODEODM_FEATURE_QUALITY`. Measured on a 3-frame facade set: `lowest` (~150 features per frame) and `low` both abort, `medium` reconstructs. The stage log is in the task directory inside the container: `docker compose exec nodeodm sh -c 'tail -40 /var/www/data/<task-uuid>/task_output.txt'` - fetch the uuid from the worker log before the task is removed. |
 | `Only ODM's 2.5D mesh ... is available` in the worker log | ODM produced `odm_texturing_25d/` but no full 3D model - the reconstruction did not solve a real 3D scene. The uploaded asset is a planar mesh: check the dataset overlap. |
-| The 3D page shows a model, then it is gone after a reload | The mesh never reached storage. The 3D page reconstructs in the browser and then uploads the `.glb` to `POST /projects/{id}/model3d/mesh`; when that call fails the page says so above the viewer, and the model exists only in that tab. Check the upload in `docker compose logs api` and the registration with `docker compose exec postgres psql -U facade -d facade -c 'select s3_path, created_at from models_3d order by created_at desc limit 3'`. A reconstruction ODM finished but nobody stored can be recovered from its task directory: `docker compose exec nodeodm ls /var/www/data/<task-uuid>/odm_texturing/`. |
+| The 3D page says a build failed, or shows no model after a build | The worker runs the reconstruction and records its outcome on the project (`Model3DBuild` in `app/services/model3d_build.py`). Read the error the page shows, then check `docker compose logs worker`. Confirm what was stored with `docker compose exec postgres psql -U facade -d facade -c 'select s3_path, created_at from models_3d order by created_at desc limit 3'`. A reconstruction ODM finished but the worker did not store can be recovered from its task directory: `docker compose exec nodeodm ls /var/www/data/<task-uuid>/odm_texturing/`. |
 | Login fails with a fresh token from the CLI | `JWT_SECRET_KEY` differs between the API and the worker, or the `.env` was changed after the containers started: `docker compose up -d` to re-read it. |
 | `alembic: can't find revision` | The migration file is on the host but the container has a stale bind mount: `docker compose restart api`. |
 | A name or dependency the frontend cannot resolve after pulling | The container keeps its own `node_modules` volume: `docker compose exec frontend npm install`, or `docker compose up -d --build frontend`. |

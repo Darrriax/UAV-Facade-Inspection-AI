@@ -1,8 +1,5 @@
 /** Small app-wide constants that more than one layer needs. */
 
-/** Shown in the document title and the header. */
-export const APP_NAME = 'Facade Inspection'
-
 /**
  * Page size for the offset/limit listings.
  *

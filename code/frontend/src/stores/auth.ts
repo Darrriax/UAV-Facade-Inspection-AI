@@ -16,7 +16,7 @@ import { defineStore } from 'pinia'
 
 import { fetchCurrentUser, login as loginRequest } from '@/api/auth'
 import { ApiError, describeApiError, setAccessToken } from '@/api/client'
-import { updateMyProfile } from '@/api/users'
+import { deleteMyProfilePhoto, updateMyProfile, uploadMyProfilePhoto } from '@/api/users'
 import { readStoredToken, writeStoredToken } from '@/utils/storage'
 import type { LoginPayload, MyProfileUpdatePayload, User, UserRole } from '@/types/api'
 
@@ -206,8 +206,8 @@ export const useAuthStore = defineStore('auth', () => {
    * Patch the signed-in user's own profile.
    *
    * The response is the updated row, so the store is refreshed from the
-   * server's copy instead of guessing what the API normalised (country is
-   * up-cased, names are collapsed, timestamps change).
+   * server's copy instead of guessing what the API normalised (names are
+   * collapsed, timestamps change).
    */
   async function updateProfile(payload: MyProfileUpdatePayload): Promise<User> {
     const profile = await updateMyProfile(payload)
@@ -216,8 +216,47 @@ export const useAuthStore = defineStore('auth', () => {
   }
 
   /** Change the password through the same profile endpoint. */
-  async function changePassword(password: string): Promise<User> {
-    return updateProfile({ password })
+  /**
+   * Change the password, then sign this tab in again with it.
+   *
+   * The server ends every session opened before the change (tokens older than
+   * `password_changed_at` are refused), this one included - so the store logs
+   * straight back in with the new password, and the user is not thrown out of
+   * the page they just used. Other devices get the ordinary sign-in screen.
+   */
+  async function changePassword(currentPassword: string, password: string): Promise<User> {
+    const email = user.value?.email
+    const profile = await updateProfile({ password, current_password: currentPassword })
+    if (email) {
+      const token = await loginRequest({ email, password })
+      applyToken(token.access_token)
+    }
+    return profile
+  }
+
+  /**
+   * Upload a new avatar.
+   *
+   * Separate from `updateProfile` because it is multipart, but the API answers
+   * with the same account row - so the store is refreshed from that copy, not
+   * from a guess at the new object key.
+   */
+  async function updateProfilePhoto(file: File): Promise<User> {
+    const profile = await uploadMyProfilePhoto(file)
+    user.value = profile
+    return profile
+  }
+
+  /**
+   * Remove the avatar and adopt the account row returned by the API.
+   *
+   * The response no longer has `profile_photo_s3_path`, which is also the signal
+   * the header watches to replace its avatar with initials.
+   */
+  async function deleteProfilePhoto(): Promise<User> {
+    const profile = await deleteMyProfilePhoto()
+    user.value = profile
+    return profile
   }
 
   function logout(): void {
@@ -246,6 +285,8 @@ export const useAuthStore = defineStore('auth', () => {
     refreshProfile,
     updateProfile,
     changePassword,
+    updateProfilePhoto,
+    deleteProfilePhoto,
     hasRole,
   }
 })
