@@ -176,9 +176,7 @@ class Model3DService:
         groups = self.defect_groups.list_for_model(model.id)
         # One query for every group's note: a comment lives on the 2D defect rows
         # (one note per object, per photo), and a group shows all of them merged.
-        source_ids = {
-            uuid.UUID(str(value)) for group in groups for value in (group.source_defect_ids or [])
-        }
+        source_ids = {defect_id for group in groups for defect_id in group.source_defect_ids}
         notes: dict[str, tuple[str, int, str | None]] = {}
         if source_ids:
             rows = self.session.execute(
@@ -193,7 +191,7 @@ class Model3DService:
         readings = []
         for group in groups:
             note = merge_comments(
-                [notes[str(value)] for value in (group.source_defect_ids or []) if str(value) in notes]
+                [notes[str(value)] for value in group.source_defect_ids if str(value) in notes]
             )
             readings.append(DefectGroup3DRead.model_validate(group).model_copy(update={"comment": note}))
         return DefectGroups3DRead(
@@ -218,12 +216,7 @@ class Model3DService:
         group = self.defect_groups.get_in_model(group_id, model.id)
         if group is None:
             raise NotFoundError("This defect is not on the project's active 3D model.")
-        try:
-            defect_ids = [uuid.UUID(str(value)) for value in group.source_defect_ids]
-        except (TypeError, ValueError) as exc:
-            raise NotFoundError("The 3D patch's source defects are unreadable.") from exc
-
-        candidates = self.defects.list_by_ids(defect_ids)
+        candidates = self.defects.list_by_ids(group.source_defect_ids)
         if not candidates:
             raise NotFoundError("The 3D patch has no source photos left to show.")
         best = max(candidates, key=lambda defect: _mask_area(defect.mask_polygon))
@@ -271,12 +264,7 @@ class Model3DService:
         all_ids: list[uuid.UUID] = []
 
         for group in groups:
-            try:
-                ids = [uuid.UUID(str(value)) for value in group.source_defect_ids]
-            except (TypeError, ValueError):
-                # Legacy or hand-edited provenance: skip the group, keep the
-                # rest of the report instead of failing the whole document.
-                continue
+            ids = group.source_defect_ids
             parsed.append((group, ids))
             all_ids.extend(ids)
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict
 
 from app.db.models import ImageStatus
 
@@ -74,18 +74,6 @@ class ReviewFrameRead(BaseModel):
     #: ``"camera_pitch"`` when the detector skipped this frame (tilted camera);
     #: null when it was analysed. Masks can still be drawn on it by hand.
     detection_skipped_reason: str | None = None
-    #: Outline of the building facade the segmenter found, as a ring of
-    #: normalised [0, 1] points. ``None`` when the frame was not segmented yet.
-    #: An empty list means it was segmented and no facade was found.
-    facade_polygon: list[list[dict[str, float]]] | None = None
-
-    @field_validator("facade_polygon", mode="before")
-    @classmethod
-    def _wrap_legacy_ring(cls, value: object) -> object:
-        # Frames stored before holes were kept hold one flat ring of points.
-        if isinstance(value, list) and value and isinstance(value[0], dict):
-            return [value]
-        return value
 
 
 class BulkImageUploadResponse(BaseModel):

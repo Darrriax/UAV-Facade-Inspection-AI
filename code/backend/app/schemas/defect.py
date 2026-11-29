@@ -271,7 +271,6 @@ class DefectBatchRestore(BaseModel):
     predicted_class: DefectClass | None = None
     confidence_score: float = Field(ge=0.0, le=1.0)
     mask_polygon: list[list[MaskPoint]] = Field(min_length=1, max_length=MAX_MASK_RINGS)
-    raw_mask_polygon: list[list[MaskPoint]] | None = None
     is_verified: bool
     object_index: int = Field(ge=0)
     comment: str | None = Field(default=None, max_length=MAX_COMMENT_LENGTH)

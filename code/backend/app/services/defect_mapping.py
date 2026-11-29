@@ -186,7 +186,6 @@ class MappedDefect:
     points: np.ndarray
     vertices: np.ndarray
     faces: np.ndarray
-    centroid: np.ndarray
     #: Trustworthiness of this frame's projection in [0, 1]: the cosine of the
     #: surface angle times the share of mask rays that reached the mesh.
     weight: float
@@ -284,7 +283,6 @@ class DefectMappingService:
                 if len(vertices) == 0 or len(faces) == 0:
                     logger.info("Skipping defect %s: its mask did not hit the mesh", defect.id)
                     continue
-                centroid = np.median(vertices, axis=0)
                 mapped.append(
                     MappedDefect(
                         defect=defect,
@@ -293,7 +291,6 @@ class DefectMappingService:
                         points=np.asarray(vertices, dtype=float),
                         vertices=np.asarray(vertices, dtype=float),
                         faces=np.asarray(faces, dtype=int),
-                        centroid=centroid,
                         weight=_surface_weight(mesh, pose, rings),
                     )
                 )
@@ -446,9 +443,7 @@ class DefectMappingService:
         ]
         groups = [group for group in groups if group.members]
 
-        self.session.execute(
-            delete(DefectMap3D).where(DefectMap3D.model_3d_id == model.id)
-        )
+        # The links go with their groups (ON DELETE CASCADE).
         self.session.execute(
             delete(DefectGroup3D).where(DefectGroup3D.model_3d_id == model.id)
         )
@@ -461,24 +456,15 @@ class DefectMappingService:
                 center_x=float(prepared.center[0]),
                 center_y=float(prepared.center[1]),
                 center_z=float(prepared.center[2]),
-                source_count=len(prepared.members),
                 vertices=prepared.vertices,
                 faces=prepared.faces,
-                source_defect_ids=[str(member.defect.id) for member in prepared.members],
             )
             self.session.add(group)
             self.session.flush()
-            for member in prepared.members:
-                self.session.add(
-                    DefectMap3D(
-                        defect_id=member.defect.id,
-                        model_3d_id=model.id,
-                        group_id=group.id,
-                        point_x=float(member.centroid[0]),
-                        point_y=float(member.centroid[1]),
-                        point_z=float(member.centroid[2]),
-                    )
-                )
+            # One link per source mask: the group's provenance and its count.
+            # A mask is in at most one group, but guard the key anyway.
+            for defect_id in dict.fromkeys(member.defect.id for member in prepared.members):
+                self.session.add(DefectMap3D(defect_id=defect_id, group_id=group.id))
         self.session.commit()
 
 
