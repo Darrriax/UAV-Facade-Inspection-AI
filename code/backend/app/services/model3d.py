@@ -6,7 +6,7 @@ import logging
 import uuid
 from dataclasses import dataclass
 
-from sqlalchemy import select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -20,6 +20,7 @@ from app.schemas.defect import DefectRead
 from app.schemas.model3d import DefectGroup3DRead, DefectGroups3DRead, Model3DRead
 from app.schemas.report import ReportDefectRead
 from app.services.defect import HUMAN_MASK_CONFIDENCE, DefectService
+from app.services.mesh_view import defect_view_key
 
 
 logger = logging.getLogger(__name__)
@@ -138,19 +139,52 @@ class Model3DService:
 
         The object is uploaded before this is called, so that a failed upload
         never leaves a row pointing at nothing.
+
+        A project has one model at most: a rebuild updates the existing row in
+        place instead of adding a second one. Its old groups are deleted in the
+        same transaction (they were projected onto the previous mesh, and the
+        re-mapping that follows a build creates new ones), and ``created_at`` is
+        moved to now so the row reads as the build it now describes.
+
+        Only the report stills of the deleted groups are removed from storage
+        afterwards. Every other object under ``projects/<id>/3d/`` (the mesh,
+        its untrimmed copy, the camera files) is keyed by project, not by model,
+        so the new build has already overwritten it and it must stay.
         """
         prefix = f"projects/{project_id}/3d/"
         if not s3_path.startswith(prefix):
             raise ValidationError(f"3D model key must live under '{prefix}'.")
 
-        model = self.models_3d.create({"project_id": project_id, "s3_path": s3_path})
+        model = self.models_3d.get_for_project(project_id)
+        if model is None:
+            model = self.models_3d.create({"project_id": project_id, "s3_path": s3_path})
+            self.session.commit()
+            return model
+
+        stale_group_ids = list(
+            self.session.execute(
+                select(DefectGroup3D.id).where(DefectGroup3D.model_3d_id == model.id)
+            ).scalars()
+        )
+        # The links go with their groups (ON DELETE CASCADE).
+        self.session.execute(delete(DefectGroup3D).where(DefectGroup3D.model_3d_id == model.id))
+        model.s3_path = s3_path
+        model.created_at = func.now()
+        model.updated_at = func.now()
         self.session.commit()
+        self.session.refresh(model)
+
+        for group_id in stale_group_ids:
+            key = defect_view_key(project_id, group_id)
+            try:
+                self.storage.delete(key)
+            except Exception:  # noqa: BLE001 - a leftover still costs storage only
+                logger.warning("Could not delete stale 3D view %s", key, exc_info=True)
         return model
 
-    def latest_for_project(self, project_id: uuid.UUID) -> Model3D | None:
-        """The project's active mesh - the newest one, since a re-run adds a row
-        rather than replacing the previous reconstruction."""
-        return self.models_3d.latest_for_project(project_id)
+    def get_for_project(self, project_id: uuid.UUID) -> Model3D | None:
+        """The project's active mesh (one per project at most)."""
+        return self.models_3d.get_for_project(project_id)
 
     def present(self, model: Model3D) -> Model3DRead:
         """Attach a presigned URL for the mesh so a browser can load it.

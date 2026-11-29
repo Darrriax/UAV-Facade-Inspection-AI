@@ -26,7 +26,7 @@ router = APIRouter(prefix="/projects", tags=["projects"])
     response_model=Model3DRead,
     summary="Get a project's active 3D model",
     description=(
-        "Metadata for the newest reconstruction plus a short-lived signed URL "
+        "Metadata for the project's reconstruction plus a short-lived signed URL "
         "for the `.glb` in object storage, so the browser can load the mesh "
         "without any storage credential.\n\n"
         "404 means *no model is available yet* - either the project never asked "
@@ -51,7 +51,7 @@ def get_project_model3d(
     project: VisibleProjectDep,
     model3d_service: Model3DServiceDep,
 ) -> Model3DRead:
-    model = model3d_service.latest_for_project(project.id)
+    model = model3d_service.get_for_project(project.id)
     if model is None:
         # Four distinct reasons to have no model, and the detail says which: a
         # client that only reads this endpoint has no other way to tell "wait for
@@ -94,7 +94,7 @@ def get_project_model3d_defects(
     project: VisibleProjectDep,
     model3d_service: Model3DServiceDep,
 ) -> DefectGroups3DRead:
-    model = model3d_service.latest_for_project(project.id)
+    model = model3d_service.get_for_project(project.id)
     if model is None:
         raise NotFoundError(
             "No 3D model has been built for this project yet, so its defect "
@@ -127,7 +127,7 @@ def get_project_model3d_defect_photo(
     group_id: uuid.UUID,
     model3d_service: Model3DServiceDep,
 ) -> DefectRead:
-    model = model3d_service.latest_for_project(project.id)
+    model = model3d_service.get_for_project(project.id)
     if model is None:
         raise NotFoundError(
             "No 3D model has been built for this project yet, so its defect "

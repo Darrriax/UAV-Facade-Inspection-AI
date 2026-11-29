@@ -77,30 +77,20 @@ class DefectGroup3DRepository(BaseRepository[DefectGroup3D]):
     def count_by_project(
         self, project_ids: Sequence[uuid.UUID]
     ) -> dict[uuid.UUID, dict[str, int]]:
-        """Groups per class on each project's *active* mesh.
+        """Groups per class on each project's mesh.
 
-        Only the newest model counts: a re-run adds a row instead of replacing
-        the previous reconstruction, so counting every model would report each
-        defect once per rebuild. A project with no model, or one whose mapping
-        produced no groups, is absent from the result - which is what lets the
-        caller fall back to the per-frame object counts. Groups with no source
-        link left are skipped for the same reason as in :meth:`list_for_model`.
+        A project has one model at most, so a plain join counts each physical
+        defect once. A project with no model, or one whose mapping produced no
+        groups, is absent from the result - which is what lets the caller fall
+        back to the per-frame object counts. Groups with no source link left
+        are skipped for the same reason as in :meth:`list_for_model`.
         """
         if not project_ids:
             return {}
-        # ``DISTINCT ON (project_id)`` with the newest first is Postgres' own
-        # "latest row per group"; expressing it as a join avoids counting a
-        # project's older models once a re-run has added a second one.
-        latest_model_ids = (
-            select(Model3D.id)
-            .where(Model3D.project_id.in_(project_ids))
-            .distinct(Model3D.project_id)
-            .order_by(Model3D.project_id, Model3D.created_at.desc())
-        )
         statement = (
             select(Model3D.project_id, DefectGroup3D.defect_class, func.count())
             .join(DefectGroup3D, DefectGroup3D.model_3d_id == Model3D.id)
-            .where(Model3D.id.in_(latest_model_ids))
+            .where(Model3D.project_id.in_(project_ids))
             .where(
                 select(DefectMap3D.group_id)
                 .where(DefectMap3D.group_id == DefectGroup3D.id)
