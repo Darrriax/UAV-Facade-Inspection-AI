@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, field_validator
 
 from app.db.models import ImageStatus
 
@@ -24,6 +24,11 @@ class InspectionImageRead(BaseModel):
     file_path: str
     s3_path: str | None
     status: ImageStatus
+    #: Gimbal pitch from the file's XMP; null without the tag.
+    camera_pitch_deg: float | None = None
+    #: ``"camera_pitch"`` when the detector skipped this frame (tilted camera);
+    #: null when it was analysed.
+    detection_skipped_reason: str | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -47,11 +52,40 @@ class ReviewFrameRead(BaseModel):
     project_id: uuid.UUID
     file_path: str
     status: ImageStatus
-    #: Short-lived GET URL for the frame. ``None`` when the row has no object
-    #: key, which the UI renders as "no preview" rather than a broken image.
+    #: Short-lived GET URL for the original frame. ``None`` when the row has no
+    #: object key, which the UI renders as "no preview" rather than a broken
+    #: image.
     image_url: str | None = None
-    #: Lifetime of ``image_url`` in seconds from the moment it was signed.
+    #: Small derivative for the carousel; falls back to ``image_url`` client-side
+    #: when a legacy frame has not been backfilled yet.
+    thumbnail_url: str | None = None
+    #: Medium derivative for the review canvas, so switching frames does not
+    #: download and decode a multi-megabyte original. Also has a client-side
+    #: fallback to ``image_url``.
+    preview_url: str | None = None
+    #: Lifetime of the signed URLs in seconds from the moment they were signed.
     image_url_expires_in: int = 0
+    #: Defects (objects, not detection rows) on this frame.
+    object_count: int = 0
+    #: Of those, the ones not yet confirmed by a reviewer.
+    unverified_count: int = 0
+    #: Gimbal pitch from the file's XMP; null without the tag.
+    camera_pitch_deg: float | None = None
+    #: ``"camera_pitch"`` when the detector skipped this frame (tilted camera);
+    #: null when it was analysed. Masks can still be drawn on it by hand.
+    detection_skipped_reason: str | None = None
+    #: Outline of the building facade the segmenter found, as a ring of
+    #: normalised [0, 1] points. ``None`` when the frame was not segmented yet.
+    #: An empty list means it was segmented and no facade was found.
+    facade_polygon: list[list[dict[str, float]]] | None = None
+
+    @field_validator("facade_polygon", mode="before")
+    @classmethod
+    def _wrap_legacy_ring(cls, value: object) -> object:
+        # Frames stored before holes were kept hold one flat ring of points.
+        if isinstance(value, list) and value and isinstance(value[0], dict):
+            return [value]
+        return value
 
 
 class BulkImageUploadResponse(BaseModel):
@@ -65,10 +99,25 @@ class BulkImageUploadResponse(BaseModel):
     ``POST /projects/{id}/start-processing``.
 
     ``uploaded`` counts the chunk; ``images`` are the rows it created.
+    ``skipped_duplicates`` counts files not stored because the project already
+    holds a frame with the same name and size (a retried chunk).
     """
 
     uploaded: int
+    skipped_duplicates: int = 0
     images: list[InspectionImageRead]
+
+
+class RetryFailedResponse(BaseModel):
+    """Outcome of re-queueing a project's failed frames.
+
+    ``retried_images`` is how many ``failed`` frames went back to ``pending``;
+    ``task_id`` is null when there was nothing to analyse (no failed and no
+    pending frames), which is an answer, not an error.
+    """
+
+    task_id: str | None
+    retried_images: int
 
 
 class ProcessingStartResponse(BaseModel):
@@ -98,3 +147,7 @@ class ImageStatsRead(BaseModel):
     processing: int
     completed: int
     failed: int
+    #: Frames whose defects were fabricated by the synthetic fallback (no model
+    #: weights). Anything above zero makes the progress screen show a red "demo
+    #: mode" banner. Not a status: such a frame is also counted as completed.
+    synthetic: int = 0

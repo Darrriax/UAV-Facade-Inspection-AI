@@ -1,9 +1,8 @@
 # Frontend — Automated Building Facade Inspection System
 
 Vue 3 + Vite + TypeScript SPA for the facade inspection system. The auth screens,
-the Inspector dashboard and the three-step project-creation wizard are built; the
-project workspace, the profile pages and the Admin area still render placeholders
-that print their own route metadata.
+the Inspector dashboard, the three-step project-creation wizard, the project
+workspace, the profile page and the Admin area are built.
 
 Starting the whole stack (Docker + migrations + dev server) is documented in
 [RUNBOOK.md](../RUNBOOK.md).
@@ -70,13 +69,17 @@ src/
 │                         files.ts (accepted types, upload limits, byte formatting)
 └── views/
     ├── auth/             LoginView (sign-in only - accounts are Admin-created)
-    └── inspector/
-        ├── DashboardView.vue
-        └── wizard/
-            ├── WizardLayout.vue   stepper + <RouterView />, mounted on `/projects`
-            ├── Step1Info.vue      details, cover photo, 2D/3D toggle -> POST /projects
-            ├── Step2Upload.vue    drag-and-drop, multipart upload -> POST /images
-            └── Step3Progress.vue  polls the status counters, then links to the workspace
+    ├── inspector/
+    │   ├── DashboardView.vue
+    │   ├── ReportView.vue      the inspection report: building photo, 3D
+    │   │                       position, comment, PDF download
+    │   └── wizard/
+    │       ├── WizardLayout.vue   stepper + <RouterView />, mounted on `/projects`
+    │       ├── Step1Info.vue      details, cover photo, 2D/3D toggle -> POST /projects
+    │       ├── Step2Upload.vue    drag-and-drop, multipart upload -> POST /images
+    │       └── Step3Progress.vue  polls the status counters, then links to the workspace
+    └── profile/
+        └── ProfileView.vue    details, avatar upload and password on one page
 ```
 
 ## Scripts
@@ -96,16 +99,16 @@ same-origin with the API and needs no CORS. `VITE_API_BASE_URL` (see
 ## Languages
 
 English and Ukrainian, through Vue I18n in Composition mode. **Sign-in, the
-shell, the dashboard, the whole creation wizard and the workspace are translated
-so far** - the login under `auth.login.*`, the dashboard under
-`inspector.dashboard.*` and the wizard under `inspector.wizard.*`. Shared
-vocabulary sits in its own namespaces: `app.*`, `common.*`, `language.*` and
-`status.*` (the project statuses, which `utils/projectStatus.ts` points at by
-key). Every remaining screen gets a namespace of its own (`inspector.*`,
-`admin.*`) as it is translated: the 3D viewer's error state, the frame
-inspector's empty state, the profile page and the Admin area. `en.json` is the source of truth for the schema: the Ukrainian
-catalogue has to keep the same shape, which `createI18n` checks at compile
-time.
+shell, the dashboard, the whole creation wizard, the workspace and the profile
+page are translated so far** - the login under `auth.login.*`, the dashboard
+under `inspector.dashboard.*`, the wizard under `inspector.wizard.*` and the
+profile page under `profile.*`. Shared vocabulary sits in its own namespaces:
+`app.*`, `common.*`, `language.*` and `status.*` (the project statuses, which
+`utils/projectStatus.ts` points at by key). Every remaining screen gets a
+namespace of its own (`inspector.*`, `admin.*`) as it is translated: the 3D
+viewer's error state, the frame inspector's empty state and the Admin area.
+`en.json` is the source of truth for the schema: the Ukrainian catalogue has to
+keep the same shape, which `createI18n` checks at compile time.
 
 Ukrainian needs three plural forms (`3 дефекти`, `35 дефектів`), so the i18n
 module registers its own selector under `pluralRules.uk`; counts therefore go
@@ -139,9 +142,11 @@ name) is still English until it gets a namespace of its own.
 | `/projects/:projectId/progress`      | `projects.progress`   | (inherited)                                     | wizard step 3 — YOLO / 3D status  |
 | `/projects/:projectId`               | `projects.detail`     | `requiresAuth`, `role: ['inspector','admin']`   | redirects to step 3               |
 | `/projects/:projectId/workspace`     | `projects.workspace`  | (inherited)                                     | defects + 2D/3D model             |
-| `/profile`                           | `profile`             | `requiresAuth`                                  | redirects to `profile.general`    |
-| `/profile/general`                   | `profile.general`     | (inherited)                                     | name, country, age, phone, photo  |
-| `/profile/security`                  | `profile.security`    | (inherited)                                     | password change                   |
+| `/projects/:projectId/model3d`       | `projects.model3d`    | (inherited)                                     | reconstruction viewer             |
+| `/projects/:projectId/report`        | `projects.report`     | (inherited)                                     | damage report + PDF download      |
+| `/profile`                           | `profile`             | (inherited from the shell)                      | details, avatar, password         |
+| `/profile/general`                   | —                     | (inherited)                                     | redirects to `/profile`           |
+| `/profile/security`                  | —                     | (inherited)                                     | redirects to `/profile`           |
 | `/admin`                             | `admin`               | `requiresAuth`, `role: 'admin'`                 | redirects to inspector list       |
 | `/admin/inspectors`                  | `admin.inspectors`    | (inherited)                                     | list + storage usage + on/off     |
 | `/admin/inspectors/new`              | `admin.inspectors.new`| (inherited)                                     | create an inspector account       |
@@ -197,28 +202,45 @@ otherwise `landingRouteFor(role)` from `src/router/routes/index.ts`.
 - Profiling endpoints: `GET/PATCH /users/me` (self-service profile) and
   `GET /users?role=inspector` (admin listing). `PATCH /users/{id}` with
   `{ is_active: false }` deactivates an account.
+- Profile photos: `POST /users/me/photo` takes one `file` part and returns the
+  account row; `GET /users/me/photo` signs a short-lived URL. The object key is
+  pinned under `users/<id>/` and a re-upload replaces it. A 404 from the GET is
+  the normal "no avatar yet" answer.
 - `fetch` cannot report upload progress, so the upload indicator is
   indeterminate. Real progress needs `XMLHttpRequest` (or presigned PUTs straight
   to object storage) — that is the one thing that would justify replacing
   `api/client.ts`, keeping its exported surface.
 
+## Report and comments
+
+`GET /projects/{id}/report` is the inspection document: one entry per physical
+defect on the active 3D model, each with the frame that shows it best, the mask,
+the patch centre and the note an inspector left; a project with no 3D model yet
+gets an empty report (`model_3d_id: null`). `POST /projects/{id}/report.pdf`
+prints the same payload through Playwright (headless Chromium). A printed page
+cannot run WebGL, so the request carries the stills of the building the page drew
+(`views`), plus `lang` and the browser's time zone (`tz`) for the dates.
+
+A comment is `PATCH /projects/{id}/defects/{defectId}` with `{ "comment": "..." }`
+(`null` or `""` clears it). It is stored on **every detection of the object** by
+the API, so the 2D workspace, the 3D page and the report read one comment per
+piece of damage; the report page writes it through the same endpoint.
+
 ## Not yet built (needed by the screens)
 
-1. **Project workspace** (defect list + 2D/3D model), the profile pages and the
-   whole Admin area — the routes exist and render placeholders. Until the Admin
-   area exists, an Inspector account is created from the API (`POST /users` as an
-   Admin) or with `python -m app.cli create-user`: there is no self-service
-   sign-up screen, on purpose.
-2. **Backend: presigned URL endpoints** for project photos, inspection images
-   and the profile photo, so the UI can render them. Until then the dashboard
-   draws its own placeholder covers and the avatar is initials: the API returns
-   object *keys*, which are not fetchable from the browser.
+1. **Self-service sign-up** — there is none, on purpose: an Inspector account is
+   created from the Admin area (`POST /users`) or with
+   `python -m app.cli create-user`.
+2. **Backend: presigned URL endpoints** for project photos and inspection
+   images, so the UI can render them. Covers and the avatar already have theirs;
+   the API returns object *keys* everywhere else, which are not fetchable from
+   the browser.
 3. **Backend: per-inspector storage usage.** The Admin dashboard calls for it,
    but nothing in the schema records object sizes (and S3 keys are not
    per-user), so the number cannot honestly be shown yet. Needs a `size_bytes`
    column written at upload time plus an aggregate endpoint.
 4. **Backend: defect listing** (`GET /projects/{id}/defects`) and the 3D
-   mapping read for the workspace, plus `POST /users/me/photo` for the avatar.
+   mapping read for the workspace.
 5. **Backend: a re-queue endpoint.** `task_id: null` (stored but not queued) can
    currently only be recovered by uploading the same batch again; the frames stay
    `pending`, so a `POST /projects/{id}/images/requeue` would be a small addition.

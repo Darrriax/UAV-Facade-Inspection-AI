@@ -32,8 +32,28 @@ class DefectRepository(BaseRepository[Defect]):
     def count_by_image(self, image_id: uuid.UUID) -> int:
         return self.count(image_id=image_id)
 
-    def count_by_project(self, project_id: uuid.UUID) -> int:
-        """Total defects across a project's frames (joins through images)."""
+    def count_by_project(
+        self,
+        project_id: uuid.UUID,
+        *,
+        image_id: uuid.UUID | None = None,
+    ) -> int:
+        """Count a project's defects, optionally restricted to one frame.
+
+        The frame filter is what lets the workspace fetch one page of review
+        rows instead of every detection in a 395-frame project.
+        """
+        if image_id is not None:
+            statement = (
+                select(func.count())
+                .select_from(Defect)
+                .join(InspectionImage, Defect.image_id == InspectionImage.id)
+                .where(
+                    InspectionImage.project_id == project_id,
+                    Defect.image_id == image_id,
+                )
+            )
+            return int(self.session.execute(statement).scalar_one())
         return self.counts_by_project([project_id])[project_id]
 
     def counts_by_project(
@@ -104,6 +124,44 @@ class DefectRepository(BaseRepository[Defect]):
             counts[project_id] = count
         return counts
 
+    def class_object_counts_by_project(
+        self,
+        project_ids: Sequence[uuid.UUID],
+    ) -> dict[uuid.UUID, dict[str, int]]:
+        """Object totals per defect class for several projects.
+
+        The workspace's class badges are project-wide, but it only loads one
+        frame's detections. This is the same object unit as
+        :meth:`count_objects_by_project`, split by class in one grouped query,
+        so the badges do not have to fetch every detection in the project.
+        """
+        counts: dict[uuid.UUID, dict[str, int]] = {
+            project_id: {} for project_id in project_ids
+        }
+        if not counts:
+            return counts
+
+        objects = (
+            select(Defect.image_id, Defect.object_index, Defect.defect_class)
+            .join(InspectionImage, Defect.image_id == InspectionImage.id)
+            .where(InspectionImage.project_id.in_(list(counts)))
+            .distinct()
+            .subquery()
+        )
+        statement = (
+            select(
+                InspectionImage.project_id,
+                objects.c.defect_class,
+                func.count(),
+            )
+            .select_from(objects)
+            .join(InspectionImage, InspectionImage.id == objects.c.image_id)
+            .group_by(InspectionImage.project_id, objects.c.defect_class)
+        )
+        for project_id, defect_class, count in self.session.execute(statement).all():
+            counts[project_id][defect_class.value] = count
+        return counts
+
     def count_verified_objects_by_project(
         self,
         project_ids: Sequence[uuid.UUID],
@@ -171,18 +229,23 @@ class DefectRepository(BaseRepository[Defect]):
         *,
         offset: int = 0,
         limit: int = 100,
+        image_id: uuid.UUID | None = None,
     ) -> Sequence[Defect]:
         """A project's defects, oldest first, each with its frame preloaded.
 
+        ``image_id`` narrows the page to one frame for the review workspace: it
+        needs the frame on screen, not every detection in a 395-frame sortie.
         ``selectinload`` fetches every frame of the page in one extra query,
-        rather than one query per defect: the review list needs each defect's
-        object key to sign an image URL, and a facade panel can carry a dozen
-        detections.
+        rather than one query per defect, so signing a URL remains per distinct
+        frame.
         """
+        conditions = [InspectionImage.project_id == project_id]
+        if image_id is not None:
+            conditions.append(Defect.image_id == image_id)
         statement = (
             select(Defect)
             .join(InspectionImage, Defect.image_id == InspectionImage.id)
-            .where(InspectionImage.project_id == project_id)
+            .where(*conditions)
             .options(selectinload(Defect.image))
             # id as tie-breaker: defects written in one worker batch share a
             # timestamp, and without a total order offset paging can repeat or
@@ -192,6 +255,73 @@ class DefectRepository(BaseRepository[Defect]):
             .limit(limit)
         )
         return self.session.execute(statement).scalars().all()
+
+    def list_by_ids(self, defect_ids: Sequence[uuid.UUID]) -> Sequence[Defect]:
+        """Load the exact rows a 3D group was built from.
+
+        The group stores its provenance as ids, so this is a direct key lookup -
+        no project scope needed, because the caller already resolved the group
+        through the project's own model.
+        """
+        if not defect_ids:
+            return []
+        statement = select(Defect).where(Defect.id.in_(defect_ids))
+        return self.session.execute(statement).scalars().all()
+
+    def siblings_in_object(self, defect: Defect) -> Sequence[Defect]:
+        """The other rows that make up the same object on the same frame.
+
+        A comment describes the damage, not the fragment of it a particular
+        detection covers, so writing one has to reach every row sharing
+        ``image_id`` + ``object_index``. Otherwise the 2D reviewer would show the
+        note on one fragment and not on the next, and the 3D page - which reads
+        the object's largest source mask - could miss it entirely.
+        """
+        statement = select(Defect).where(
+            Defect.image_id == defect.image_id,
+            Defect.object_index == defect.object_index,
+            Defect.id != defect.id,
+        )
+        return self.session.execute(statement).scalars().all()
+
+    def object_review_counts(
+        self, image_ids: Sequence[uuid.UUID]
+    ) -> dict[uuid.UUID, tuple[int, int]]:
+        """``(objects, unverified objects)`` per frame, in one grouped query.
+
+        Objects, not rows - the same unit the workspace lists. An object counts
+        as verified only when every one of its rows is, as everywhere else. This
+        is what lets the reviewer filter 400 frames down to the ones with damage
+        (or with damage still to review) without loading every detection.
+        """
+        if not image_ids:
+            return {}
+        per_object = (
+            select(
+                Defect.image_id,
+                Defect.object_index,
+                func.bool_and(Defect.is_verified).label("verified"),
+            )
+            .where(Defect.image_id.in_(list(image_ids)))
+            .group_by(Defect.image_id, Defect.object_index)
+            .subquery()
+        )
+        statement = select(
+            per_object.c.image_id,
+            func.count(),
+            func.count().filter(per_object.c.verified.is_(False)),
+        ).group_by(per_object.c.image_id)
+        return {
+            image_id: (int(total), int(unverified))
+            for image_id, total, unverified in self.session.execute(statement)
+        }
+
+    def object_index_in_use(self, image_id: uuid.UUID, object_index: int) -> bool:
+        """Does any row on this frame already carry ``object_index``?"""
+        statement = select(Defect.id).where(
+            Defect.image_id == image_id, Defect.object_index == object_index
+        ).limit(1)
+        return self.session.execute(statement).first() is not None
 
     def get_in_project(self, defect_id: uuid.UUID, project_id: uuid.UUID) -> Defect | None:
         """Fetch a defect only if it belongs to ``project_id``.

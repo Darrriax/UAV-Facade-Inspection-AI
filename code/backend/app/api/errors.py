@@ -13,8 +13,10 @@ from fastapi.responses import JSONResponse
 from app.core.exceptions import (
     AuthenticationError,
     ConflictError,
+    FieldValidationError,
     NotFoundError,
     PermissionDeniedError,
+    ReportRenderError,
     StorageError,
     ValidationError,
 )
@@ -47,6 +49,16 @@ def register_exception_handlers(app: FastAPI) -> None:
             content={"detail": exc.message},
         )
 
+    @app.exception_handler(ReportRenderError)
+    async def _handle_report_render(_: Request, exc: ReportRenderError) -> JSONResponse:
+        # Chromium missing or unable to start: the request was fine, the
+        # deployment is not. 503 says "try again once it is fixed" rather than
+        # blaming the caller, and the message names the missing piece.
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"detail": exc.message},
+        )
+
     @app.exception_handler(NotFoundError)
     async def _handle_not_found(_: Request, exc: NotFoundError) -> JSONResponse:
         return JSONResponse(
@@ -59,6 +71,17 @@ def register_exception_handlers(app: FastAPI) -> None:
         return JSONResponse(
             status_code=status.HTTP_409_CONFLICT,
             content={"detail": exc.message},
+        )
+
+    @app.exception_handler(FieldValidationError)
+    async def _handle_field_validation(_: Request, exc: FieldValidationError) -> JSONResponse:
+        return JSONResponse(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            content={
+                "detail": [
+                    {"type": exc.error_type, "loc": ["body", exc.field], "msg": exc.message}
+                ]
+            },
         )
 
     @app.exception_handler(PermissionDeniedError)

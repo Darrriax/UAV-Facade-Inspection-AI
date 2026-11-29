@@ -20,7 +20,7 @@
  * **The annotated view is a display mode, not a second screen.** `annotated`
  * dims the photo and opens the mask shapes as bright windows (see
  * `DefectMaskOverlay`); switching to the plain photo hides the masks entirely,
- * which is what a reviewer wants when judging the facade itself. That state and
+ * which is what a reviewer wants when judging the wall itself. That state and
  * the armed tool live in the parent, because the tool buttons sit in the panel
  * beside this canvas - the canvas must not keep private state the panel cannot
  * see or clear.
@@ -40,10 +40,13 @@ import { IMAGE_STATUSES } from '@/types/api'
 import type { ImageStatus } from '@/types/api'
 import {
   isObjectFocused,
+  type FrameFilter,
   type FrameGroup,
   type MaskObject,
   type MaskShape,
+  type ViewMode,
 } from '@/utils/defects'
+import type { PaintSettings, PaintStroke } from '@/utils/maskPaint'
 
 const props = withDefaults(
   defineProps<{
@@ -52,20 +55,39 @@ const props = withDefaults(
     index: number
     /** The frame's damage, already merged into objects. */
     objects?: MaskObject[]
-    /** False shows the plain photo with no masks. */
-    annotated?: boolean
+    /** What the canvas shows: the plain photo or the damage masks. */
+    viewMode?: ViewMode
     /** Detection focused in the panel; its object is drawn as the solid mask. */
     activeDefectId?: string | null
+    /** The armed brush or eraser; null leaves the photo read-only. */
+    paint?: PaintSettings | null
+    /** Which frames the parent passed in `frames` (shown in the filter select). */
+    filter?: FrameFilter
+    /** Empty-state wording, when `frames` is empty because of the filter. */
+    emptyTitle?: string
+    emptyBody?: string
   }>(),
-  { objects: () => [], annotated: true, activeDefectId: null },
+  { objects: () => [], viewMode: 'defects', activeDefectId: null, paint: null, filter: 'all' },
 )
 
 const emit = defineEmits<{
   select: [imageId: string]
-  /** The plain / annotated switch. */
-  setView: [annotated: boolean]
+  /** The eye button asks for the next view mode. */
+  setView: [mode: ViewMode]
   focus: [object: MaskObject]
+  /** A finished brush or eraser drag on the photo, in frame coordinates. */
+  paint: [stroke: PaintStroke]
+  /** The frame filter select changed. */
+  setFilter: [filter: FrameFilter]
+  /** Open the original on the whole screen. */
+  fullscreen: []
 }>()
+
+const FILTERS: readonly FrameFilter[] = ['all', 'defects', 'unverified']
+
+function onFilterChange(event: Event): void {
+  emit('setFilter', (event.target as HTMLSelectElement).value as FrameFilter)
+}
 
 const { t } = useI18n()
 
@@ -101,8 +123,10 @@ const activeStatus = computed(() => active.value?.status ?? null)
  * What pressing the eye does: the label names the view the button *switches
  * to*, which is the one thing a two-state toggle cannot show on its face.
  */
+const NEXT_VIEW: Record<ViewMode, ViewMode> = { photo: 'defects', defects: 'photo' }
+
 const viewLabel = computed(() =>
-  props.annotated ? t('inspector.workspace.view.plain') : t('inspector.workspace.view.annotated'),
+  t('inspector.workspace.view.next', { mode: t(`inspector.workspace.view.${NEXT_VIEW[props.viewMode]}`) }),
 )
 
 const thumbs = ref<(HTMLElement | null)[]>([])
@@ -133,13 +157,27 @@ const warmed = new Set<string>()
 function warmNeighbours(): void {
   for (const offset of [1, -1, 2, -2]) {
     const neighbour = props.frames[props.index + offset]
-    const url = neighbour?.imageUrl
+    const url = neighbour?.previewUrl ?? neighbour?.imageUrl
     if (!url || warmed.has(url)) continue
     warmed.add(url)
     const image = new Image()
     image.decoding = 'async'
     image.src = url
   }
+}
+
+/**
+ * Fall back to the original if a legacy frame has no thumbnail yet.
+ *
+ * The flag on the element stops a broken original from retrying itself in a
+ * loop; the browser then shows the frame's "no image" state.
+ */
+function onThumbError(event: Event): void {
+  const image = event.target as HTMLImageElement
+  const fallback = image.dataset.fallback
+  if (!fallback || image.dataset.usingFallback === 'true') return
+  image.dataset.usingFallback = 'true'
+  image.src = fallback
 }
 
 // Keep the frame on screen visible in the strip: with a few hundred frames the
@@ -207,28 +245,53 @@ function onFocus(shape: MaskShape): void {
           {{ t(STATUS_KEYS[activeStatus]) }}
         </span>
 
-        <span class="ml-auto shrink-0 text-[11px] tabular-nums text-slate-400">
+        <!-- Which frames the strip, the counter and the arrows walk through. -->
+        <label class="sr-only" for="frame-filter">{{ t('inspector.workspace.filter.label') }}</label>
+        <select
+          id="frame-filter"
+          class="ml-auto h-8 shrink-0 rounded-lg border border-slate-700 bg-slate-900 px-2 text-xs text-slate-200 focus-visible:outline-2 focus-visible:outline-blue-500"
+          :value="filter"
+          :title="t('inspector.workspace.filter.label')"
+          @change="onFilterChange"
+        >
+          <option v-for="option in FILTERS" :key="option" :value="option">
+            {{ t(`inspector.workspace.filter.${option}`) }}
+          </option>
+        </select>
+
+        <span class="shrink-0 text-[11px] tabular-nums text-slate-400">
           {{ t('inspector.workspace.frame.counter', { index: index + 1, total: frames.length }) }}
         </span>
 
         <!--
-          One round button, not a two-state segmented control: the eye shows what
-          the canvas is showing right now, and pressing it flips that.
+          Toggles photo <-> defects. The icon shows the view on screen
+          now; the label names the view the next press switches to.
         -->
         <button
           type="button"
           class="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full border transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-500"
           :class="
-            annotated
-              ? 'border-blue-400 bg-blue-500/20 text-blue-100 hover:bg-blue-500/30'
-              : 'border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-800'
+            viewMode === 'photo'
+              ? 'border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-800'
+              : 'border-blue-400 bg-blue-500/20 text-blue-100 hover:bg-blue-500/30'
           "
-          :aria-pressed="annotated"
+          :data-view="viewMode"
           :aria-label="viewLabel"
           :title="viewLabel"
-          @click="emit('setView', !annotated)"
+          @click="emit('setView', NEXT_VIEW[viewMode])"
         >
-          <AppIcon :name="annotated ? 'eye' : 'eyeOff'" class="h-4 w-4" />
+          <AppIcon :name="viewMode === 'photo' ? 'eyeOff' : 'eye'" class="h-4 w-4" />
+        </button>
+
+        <!-- The full-resolution original on the whole screen (also F). -->
+        <button
+          type="button"
+          class="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-slate-700 bg-slate-900 text-slate-300 transition hover:bg-slate-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-500"
+          :aria-label="t('inspector.workspace.fullscreen')"
+          :title="t('inspector.workspace.fullscreen')"
+          @click="emit('fullscreen')"
+        >
+          <AppIcon name="expand" class="h-4 w-4" />
         </button>
       </div>
 
@@ -257,13 +320,16 @@ function onFocus(shape: MaskShape): void {
 
         <div class="flex h-full min-h-0 w-full items-center justify-center overflow-hidden">
           <DefectMaskOverlay
-            :src="active.imageUrl"
-            :shapes="annotated ? shapes : []"
-            :dim="annotated"
+            :src="active.previewUrl ?? active.imageUrl"
+            :fallback-src="active.imageUrl"
+            :shapes="viewMode === 'defects' ? shapes : []"
+            :dim="viewMode === 'defects'"
             fit="contain"
+            :paint="paint"
             :alt="t('inspector.workspace.canvas.alt', { file: active.filePath, n: objects.length }, objects.length)"
             :empty-label="t('inspector.workspace.canvas.noObjectKey')"
             @focus="onFocus"
+            @paint="emit('paint', $event)"
           />
         </div>
 
@@ -304,11 +370,13 @@ function onFocus(shape: MaskShape): void {
           @click="emit('select', frame.imageId)"
         >
           <img
-            v-if="frame.imageUrl"
-            :src="frame.imageUrl"
+            v-if="frame.thumbnailUrl ?? frame.imageUrl"
+            :src="frame.thumbnailUrl ?? frame.imageUrl ?? undefined"
+            :data-fallback="frame.imageUrl ?? ''"
             alt=""
             loading="lazy"
             class="h-full w-full object-cover"
+            @error="onThumbError"
           />
           <span
             v-else
@@ -332,14 +400,36 @@ function onFocus(shape: MaskShape): void {
       </div>
     </template>
 
-    <div v-else class="flex flex-1 flex-col items-center justify-center gap-3 px-8 text-center">
-      <span class="inline-flex h-12 w-12 items-center justify-center rounded-full bg-slate-900">
-        <AppIcon name="image" class="h-6 w-6 text-slate-500" />
-      </span>
-      <p class="text-sm font-medium text-slate-300">{{ t('inspector.workspace.empty.title') }}</p>
-      <p class="max-w-sm text-xs text-slate-500">
-        {{ t('inspector.workspace.empty.body') }}
-      </p>
-    </div>
+    <template v-else>
+      <!-- An empty *category* keeps its filter, so the user can choose another. -->
+      <div
+        v-if="filter !== 'all'"
+        class="flex items-center justify-end border-b border-slate-800 px-4 py-2.5"
+      >
+        <label class="sr-only" for="frame-filter-empty">{{ t('inspector.workspace.filter.label') }}</label>
+        <select
+          id="frame-filter-empty"
+          class="h-8 rounded-lg border border-slate-700 bg-slate-900 px-2 text-xs text-slate-200 focus-visible:outline-2 focus-visible:outline-blue-500"
+          :value="filter"
+          :title="t('inspector.workspace.filter.label')"
+          @change="onFilterChange"
+        >
+          <option v-for="option in FILTERS" :key="option" :value="option">
+            {{ t(`inspector.workspace.filter.${option}`) }}
+          </option>
+        </select>
+      </div>
+      <div class="flex flex-1 flex-col items-center justify-center gap-3 px-8 text-center">
+        <span class="inline-flex h-12 w-12 items-center justify-center rounded-full bg-slate-900">
+          <AppIcon name="image" class="h-6 w-6 text-slate-500" />
+        </span>
+        <p class="text-sm font-medium text-slate-300">
+          {{ emptyTitle ?? t('inspector.workspace.empty.title') }}
+        </p>
+        <p class="max-w-sm text-xs text-slate-500">
+          {{ emptyBody ?? t('inspector.workspace.empty.body') }}
+        </p>
+      </div>
+    </template>
   </div>
 </template>

@@ -57,22 +57,4 @@ export default defineConfig({
       },
     },
   },
-  build: {
-    rollupOptions: {
-      output: {
-        /**
-         * Keep the 3D stack out of the entry chunk, so the login, dashboard and
-         * admin screens do not download and parse three.js. The three.js and
-         * TresJS modules go into one chunk together: splitting them apart would
-         * leave the two chunks importing each other in a circle.
-         */
-        manualChunks(id: string) {
-          if (id.includes('/node_modules/three/') || id.includes('/node_modules/@tresjs/')) {
-            return 'vendor-3d'
-          }
-          return undefined
-        },
-      },
-    },
-  },
 })

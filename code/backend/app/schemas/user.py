@@ -3,7 +3,7 @@
 ``password_hash`` is never exposed: the read schema simply has no such field, so
 it cannot leak through a response even by accident.
 
-The profile block (names, country, age, phone) lives in a mixin shared by every
+The profile block (names, phone, UAV type) lives in a mixin shared by every
 *write* contract, so an account an Admin creates and a profile its owner edits
 later are validated by exactly the same rules. :class:`UserRead` lists its
 fields explicitly instead of inheriting the mixin: a read schema must not carry
@@ -21,21 +21,12 @@ from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 from app.core.security import MAX_PASSWORD_BYTES
 from app.db.models import UserRole
 
-#: Country is stored as an ISO 3166-1 alpha-2 code, so the client can render the
-#: name, flag and phone prefix from its own table instead of us shipping i18n
-#: data. Enforced rather than free text: "Ukraine", "UA" and "uk" would
-#: otherwise all end up in the column and break every later group-by.
-COUNTRY_CODE_PATTERN = re.compile(r"^[A-Z]{2}$")
-
 #: Deliberately permissive: what is stored is a display string, not a number we
 #: do arithmetic on. The digit count (7..15, the ITU E.164 range) is the part
 #: that actually matters.
 PHONE_PATTERN = re.compile(r"^\+?[0-9][0-9\s\-().]{4,30}$")
 MIN_PHONE_DIGITS = 7
 MAX_PHONE_DIGITS = 15
-
-MIN_AGE = 0
-MAX_AGE = 120
 
 
 def _collapse(value: object) -> object:
@@ -79,43 +70,25 @@ class ProfileFields(BaseModel):
 
     first_name: str | None = Field(default=None, max_length=100, examples=["Dmytro"])
     last_name: str | None = Field(default=None, max_length=100, examples=["Yakovenko"])
-    country: str | None = Field(
-        default=None,
-        description="ISO 3166-1 alpha-2 country code, stored upper-case.",
-        examples=["UA"],
-    )
-    age: int | None = Field(default=None, ge=MIN_AGE, le=MAX_AGE, examples=[22])
     phone_number: str | None = Field(
         default=None,
         max_length=32,
         description="Display string; 7-15 digits with optional '+', spaces and separators.",
         examples=["+380 67 123 45 67"],
     )
+    uav_type: str | None = Field(
+        default=None,
+        max_length=100,
+        description="The drone the inspector flies, as printed in the report.",
+        examples=["DJI Mavic 3E"],
+    )
 
-    @field_validator("first_name", "last_name", mode="before")
+    @field_validator("first_name", "last_name", "uav_type", mode="before")
     @classmethod
     def _normalise_name(cls, value: object) -> object:
         # Collapsing runs of whitespace here also stops "  Anna  " from being
         # rejected by max_length on a name that is legitimately 8 characters.
         return _collapse(value)
-
-    @field_validator("country", mode="after")
-    @classmethod
-    def _normalise_country(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        # No min/max length on the field itself, so that this message - rather
-        # than a bare "at most 2 characters" - is what the form displays.
-        collapsed = _collapse(value)
-        if collapsed is None:
-            return None
-        # Up-cased rather than rejected: a lowercase code is the same country,
-        # and normalising here is what keeps the column (and any later group-by
-        # on it) consistent.
-        code = str(collapsed).upper()
-        if not COUNTRY_CODE_PATTERN.match(code):
-            raise ValueError("country must be an ISO 3166-1 alpha-2 code, e.g. 'UA'")
-        return code
 
     @field_validator("phone_number", mode="after")
     @classmethod
@@ -171,6 +144,10 @@ class UserProfileUpdate(ProfileFields):
     """
 
     password: str | None = Field(default=None, min_length=8, max_length=MAX_PASSWORD_BYTES)
+    #: Required with ``password`` when the account changes its own password:
+    #: an open tab or a stolen token must not be enough to take the account
+    #: over. An Admin resetting somebody else's password does not send it.
+    current_password: str | None = Field(default=None, max_length=MAX_PASSWORD_BYTES)
     profile_photo_s3_path: str | None = Field(default=None, max_length=1024)
 
     @field_validator("password")
@@ -204,9 +181,8 @@ class UserRead(UserBase):
     is_active: bool
     first_name: str | None = None
     last_name: str | None = None
-    country: str | None = None
-    age: int | None = None
     phone_number: str | None = None
+    uav_type: str | None = None
     profile_photo_s3_path: str | None = None
     created_at: datetime
     updated_at: datetime

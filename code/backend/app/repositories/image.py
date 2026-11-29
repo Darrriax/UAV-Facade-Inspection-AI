@@ -31,8 +31,49 @@ class InspectionImageRepository(BaseRepository[InspectionImage]):
         )
         return self.session.execute(statement).scalars().all()
 
+    def name_size_pairs(
+        self, project_id: uuid.UUID, filenames: Sequence[str]
+    ) -> set[tuple[str, int]]:
+        """``(filename, size)`` of the project's frames among ``filenames``.
+
+        One query per upload chunk, narrowed to the names in that chunk, so the
+        duplicate check costs the same for the 400th chunk as for the first.
+        Rows uploaded before sizes were recorded (NULL) never match.
+
+        ``failed`` frames are left out on purpose: uploading the same file
+        again is how a failed frame is retried (the progress screen says so),
+        and skipping it as a duplicate would make that advice a dead end.
+        """
+        if not filenames:
+            return set()
+        statement = select(InspectionImage.file_path, InspectionImage.file_size).where(
+            InspectionImage.project_id == project_id,
+            InspectionImage.file_path.in_(list(filenames)),
+            InspectionImage.file_size.is_not(None),
+            InspectionImage.status != ImageStatus.FAILED,
+        )
+        return {(name, size) for name, size in self.session.execute(statement)}
+
     def count_by_project(self, project_id: uuid.UUID) -> int:
         return self.count(project_id=project_id)
+
+    def first_stored_for_project(self, project_id: uuid.UUID) -> InspectionImage | None:
+        """The earliest frame of a project that has bytes in object storage.
+
+        The stand-in cover of a project nobody gave a cover photo to. Same order
+        as every frame listing (upload time, then id), so the stand-in is the
+        frame the workspace opens on, and it stays stable between requests.
+        """
+        statement = (
+            select(InspectionImage)
+            .where(
+                InspectionImage.project_id == project_id,
+                InspectionImage.s3_path.is_not(None),
+            )
+            .order_by(InspectionImage.created_at.asc(), InspectionImage.id)
+            .limit(1)
+        )
+        return self.session.execute(statement).scalars().first()
 
     def get_many_stored_by_project(self, project_id: uuid.UUID) -> Sequence[InspectionImage]:
         """Every frame of a project that has bytes in object storage.
@@ -72,6 +113,26 @@ class InspectionImageRepository(BaseRepository[InspectionImage]):
     def status_breakdown(self, project_id: uuid.UUID) -> dict[str, int]:
         """Counts per status - one query instead of loading every row."""
         return self.status_counts_for_projects([project_id]).get(project_id, {})
+
+    def synthetic_counts_for_projects(
+        self, project_ids: Sequence[uuid.UUID]
+    ) -> dict[uuid.UUID, int]:
+        """Frames with fabricated (synthetic) defects, per project, in one query.
+
+        Projects without any are absent - which is every project in a normal
+        run, since the fallback is off by default.
+        """
+        if not project_ids:
+            return {}
+        statement = (
+            select(InspectionImage.project_id, func.count())
+            .where(
+                InspectionImage.project_id.in_(list(project_ids)),
+                InspectionImage.is_synthetic.is_(True),
+            )
+            .group_by(InspectionImage.project_id)
+        )
+        return {project_id: count for project_id, count in self.session.execute(statement).all()}
 
     def status_counts_for_projects(
         self,
@@ -148,6 +209,24 @@ class InspectionImageRepository(BaseRepository[InspectionImage]):
                 InspectionImage.project_id == project_id,
                 InspectionImage.status == ImageStatus.PROCESSING,
                 InspectionImage.updated_at < cutoff,
+            )
+            .values(status=ImageStatus.PENDING)
+        )
+        result = self.session.execute(statement)
+        self.session.flush()
+        return int(result.rowcount or 0)
+
+    def requeue_failed(self, project_id: uuid.UUID) -> int:
+        """Put a project's ``failed`` frames back to ``pending`` for another run.
+
+        Guarded on the current status in the statement itself, so a frame that
+        another request already re-queued is not counted twice.
+        """
+        statement = (
+            update(InspectionImage)
+            .where(
+                InspectionImage.project_id == project_id,
+                InspectionImage.status == ImageStatus.FAILED,
             )
             .values(status=ImageStatus.PENDING)
         )

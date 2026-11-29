@@ -14,8 +14,9 @@
  * disagreeing with the router.
  *
  * The header carries the title only: the walkthrough sentence and the "All
- * projects" escape hatch were dropped, because the sidebar already links back
- * to the dashboard and the stepper itself says what the three steps are.
+ * projects" escape hatch were dropped, because the header navigation already
+ * links back to the dashboard and the stepper itself says what the three steps
+ * are.
  */
 
 import { computed } from 'vue'
@@ -37,13 +38,15 @@ const { t } = useI18n()
  * Spelled out rather than imported from the stepper because a `<script setup>`
  * block cannot export a type, and the shape is two strings.
  */
-const STEP_KEYS: readonly { label: string; hint: string }[] = [
-  { label: 'inspector.wizard.steps.details.label', hint: 'inspector.wizard.steps.details.hint' },
-  { label: 'inspector.wizard.steps.upload.label', hint: 'inspector.wizard.steps.upload.hint' },
-  { label: 'inspector.wizard.steps.processing.label', hint: 'inspector.wizard.steps.processing.hint' },
+const STEP_KEYS: readonly { label: string; stepLabel: string }[] = [
+  { label: 'inspector.wizard.steps.details.label', stepLabel: 'inspector.wizard.steps.stepNumber1' },
+  { label: 'inspector.wizard.steps.upload.label', stepLabel: 'inspector.wizard.steps.stepNumber2' },
+  { label: 'inspector.wizard.steps.processing.label', stepLabel: 'inspector.wizard.steps.stepNumber3' },
 ]
 
-const steps = computed(() => STEP_KEYS.map((step) => ({ label: t(step.label), hint: t(step.hint) })))
+const steps = computed(() =>
+  STEP_KEYS.map((step) => ({ label: t(step.label), stepLabel: t(step.stepLabel) })),
+)
 
 /** Route names of the three steps, in order - indices match `STEPS`. */
 const STEP_ROUTES = [ROUTE_NAMES.projectNew, ROUTE_NAMES.projectPhotos, ROUTE_NAMES.projectProgress] as const
@@ -55,6 +58,27 @@ const activeIndex = computed(() => {
   const index = STEP_ROUTES.indexOf(route.name as (typeof STEP_ROUTES)[number])
   return index === -1 ? 0 : index
 })
+
+/**
+ * The heading: what the user is typing on step 1, before anything is saved,
+ * so the page names the project as soon as it has a name. After that, the
+ * saved name.
+ */
+const title = computed(() => {
+  const typed = activeIndex.value === 0 ? wizard.draft?.name.trim() : ''
+  return typed || wizard.projectName || t('inspector.wizard.untitled')
+})
+
+/**
+ * "New inspection project" only for a project this flow is creating. A
+ * dashboard card can open the progress screen of an existing project, and
+ * calling that one "new" was simply wrong.
+ */
+const eyebrow = computed(() =>
+  activeIndex.value === 0 || wizard.createdInSession
+    ? t('inspector.wizard.eyebrow')
+    : t('inspector.wizard.eyebrowExisting'),
+)
 
 /**
  * The project this flow is about: the one in the URL, or the one step 1 just
@@ -75,9 +99,10 @@ function linkFor(index: number): RouteLocationRaw | null {
   if (index === 0) return { name: ROUTE_NAMES.projectNew }
   const id = projectId.value
   if (id === null) return null
-  return index === 1
-    ? { name: ROUTE_NAMES.projectPhotos, params: { projectId: id } }
-    : { name: ROUTE_NAMES.projectProgress, params: { projectId: id } }
+  if (index === 1) return { name: ROUTE_NAMES.projectPhotos, params: { projectId: id } }
+  // Processing needs frames to process: step 3 opens only once some were stored or queued.
+  if (!wizard.hasFrames) return null
+  return { name: ROUTE_NAMES.projectProgress, params: { projectId: id } }
 }
 </script>
 
@@ -86,10 +111,10 @@ function linkFor(index: number): RouteLocationRaw | null {
     <header class="flex flex-wrap items-start justify-between gap-4">
       <div class="min-w-0">
         <p class="text-xs font-medium tracking-wide text-slate-500 uppercase">
-          {{ t('inspector.wizard.eyebrow') }}
+          {{ eyebrow }}
         </p>
         <h1 class="mt-1 truncate text-2xl font-semibold tracking-tight text-slate-900">
-          {{ wizard.projectName ?? t('inspector.wizard.untitled') }}
+          {{ title }}
         </h1>
       </div>
     </header>

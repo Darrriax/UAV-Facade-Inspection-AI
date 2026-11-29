@@ -99,6 +99,35 @@ class ObjectStorage:
             raise StorageError(f"Could not download object '{key}': {exc}") from exc
         return destination
 
+    def read_bytes(self, key: str) -> bytes:
+        """Read an object into memory.
+
+        Only the report uses this: a PDF embeds its photos, so the bytes have to
+        be fetched server-side rather than pointed at by a URL. Everything that
+        renders in a browser keeps using :meth:`presigned_url` - streaming a
+        multi-megabyte frame through the API would be the wrong default.
+        """
+        try:
+            response = self.client.get_object(Bucket=self.bucket, Key=key)
+            return response["Body"].read()
+        except (BotoCoreError, ClientError) as exc:
+            raise StorageError(f"Could not read object '{key}': {exc}") from exc
+
+    def read_head(self, key: str, length: int) -> bytes:
+        """The first ``length`` bytes of an object (an HTTP Range request).
+
+        For reading a photo's EXIF/XMP header without downloading the whole
+        frame: the camera metadata the 3D mapping needs sits in the first
+        segments of the JPEG.
+        """
+        try:
+            response = self.client.get_object(
+                Bucket=self.bucket, Key=key, Range=f"bytes=0-{max(0, length - 1)}"
+            )
+            return response["Body"].read()
+        except (BotoCoreError, ClientError) as exc:
+            raise StorageError(f"Could not read object '{key}': {exc}") from exc
+
     def delete(self, key: str) -> None:
         """Best-effort delete, used to roll back a partially stored batch."""
         try:
@@ -116,6 +145,13 @@ class ObjectStorage:
             )
         except (BotoCoreError, ClientError) as exc:
             raise StorageError(f"Could not sign a URL for '{key}': {exc}") from exc
+
+    def object_size(self, key: str) -> int:
+        """Size of a stored object in bytes (one HEAD request)."""
+        try:
+            return int(self.client.head_object(Bucket=self.bucket, Key=key)["ContentLength"])
+        except (BotoCoreError, ClientError) as exc:
+            raise StorageError(f"Could not inspect object '{key}': {exc}") from exc
 
     def object_exists(self, key: str) -> bool:
         try:
@@ -210,6 +246,19 @@ def _rules_equal(existing: Sequence[dict[str, Any]], desired: Sequence[dict[str,
     )
 
 
+#: botocore >= 1.36 validates response checksums by default (``when_supported``)
+#: and rejects a body whose advertised checksum it disagrees with. Garage does
+#: not have to advertise one, and where it does the read fails outright with
+#: "Expected checksum ... did not match" - which is how every photo in the first
+#: generated report went missing. ``when_required`` keeps validation for the
+#: operations that ask for it and leaves plain GETs alone.
+_CHECKSUM_OPTIONS: dict[str, str] = (
+    {"response_checksum_validation": "when_required"}
+    if "response_checksum_validation" in BotoConfig.OPTION_DEFAULTS
+    else {}
+)
+
+
 def build_client(endpoint_url: str | None = None) -> Any:
     client: Any = boto3.client(
         "s3",
@@ -224,6 +273,7 @@ def build_client(endpoint_url: str | None = None) -> Any:
             # Garage serves path-style addressing; virtual-host style would try
             # to resolve <bucket>.garage, which does not exist in compose.
             s3={"addressing_style": "path"},
+            **_CHECKSUM_OPTIONS,
         ),
     )
     return client
@@ -325,6 +375,22 @@ def image_object_key(project_id: Any, image_id: Any, suffix: str) -> str:
     return f"projects/{project_id}/images/{image_id}{suffix}"
 
 
+def preview_object_key(project_id: Any, image_id: Any) -> str:
+    """Medium JPEG used as the review canvas.
+
+    The original UAV frame is several thousand pixels wide and roughly 10 MB;
+    the reviewer only ever displays it at viewport size. A fixed, deterministic
+    key keeps this an implementation detail of the image service rather than a
+    column every existing row needs a migration for.
+    """
+    return f"projects/{project_id}/previews/{image_id}.jpg"
+
+
+def thumbnail_object_key(project_id: Any, image_id: Any) -> str:
+    """Small JPEG used by the frame carousel."""
+    return f"projects/{project_id}/thumbnails/{image_id}.jpg"
+
+
 def cover_object_key(project_id: Any, suffix: str) -> str:
     """Canonical key of a project's cover photo: ``projects/<project>/cover<ext>``.
 
@@ -334,3 +400,14 @@ def cover_object_key(project_id: Any, suffix: str) -> str:
     ``PATCH /projects/{id}`` enforces on ``main_photo_s3_path``.
     """
     return f"projects/{project_id}/cover{suffix}"
+
+
+def avatar_object_key(user_id: Any, suffix: str) -> str:
+    """Canonical key of a user's profile photo: ``users/<user>/avatar<ext>``.
+
+    The same fixed-basename idea as :func:`cover_object_key`: an account has
+    exactly one avatar, so a re-upload replaces the object instead of leaving
+    copies behind. The key stays under the user's own prefix, which is the
+    invariant ``PATCH /users/me`` enforces on ``profile_photo_s3_path``.
+    """
+    return f"users/{user_id}/avatar{suffix}"

@@ -7,19 +7,28 @@
  * - so no listing here returns something directly renderable in an `<img>`.
  */
 
-import { apiRequest, apiRequestAllPages } from './client'
+import { apiRequest, apiRequestAllPages, apiRequestBlob } from './client'
 import type {
+  DefectBatchOperation,
+  DefectBatchResponse,
   BulkImageUploadResponse,
   Defect,
+  DefectCreatePayload,
+  DefectListQuery,
   InspectionImage,
+  MaskRing,
   Page,
   PaginationQuery,
   PresignedUrl,
   ProcessingStartResponse,
+  RetryFailedResponse,
   Project,
   ProjectCreatePayload,
+  ProjectDefectGroups3D,
   ProjectImageStats,
+  ProjectListQuery,
   ProjectModel3D,
+  ProjectReport,
   ProjectUpdatePayload,
   ReviewFrame,
 } from '@/types/api'
@@ -30,7 +39,7 @@ import type {
  * newest first.
  */
 export function listProjects(
-  query: PaginationQuery = {},
+  query: ProjectListQuery = {},
   signal?: AbortSignal,
 ): Promise<Page<Project>> {
   return apiRequest<Page<Project>>('/projects', { query: { ...query }, signal })
@@ -94,17 +103,36 @@ export function uploadProjectMainPhoto(
 }
 
 /**
+ * `DELETE /projects/{id}/main-photo` - remove a project's cover photo.
+ *
+ * Owner-scoped, like the upload. The server deletes the stored object and
+ * clears `main_photo_s3_path`, then returns the updated project, so the dialog
+ * and the dashboard card can drop the old signed URL together. Calling it for
+ * a project without a cover is a no-op.
+ */
+export function deleteProjectMainPhoto(projectId: string): Promise<Project> {
+  return apiRequest<Project>(`/projects/${projectId}/main-photo`, { method: 'DELETE' })
+}
+
+/**
  * `GET /projects/{id}/main-photo` - a short-lived URL for the cover photo.
  *
  * Requested per render rather than stored: the API keeps only the object key,
  * and the URL expires. A 404 means the project has no cover yet (or is not
  * visible to the caller), which is the cue to render a placeholder instead.
+ *
+ * `fallback: true` asks for the project's first frame when there is no cover,
+ * which is what the dashboard card shows. Off by default: the edit dialog asks
+ * whether an uploaded cover exists, and a frame must not pass for one there.
  */
 export function getProjectMainPhotoUrl(
   projectId: string,
-  signal?: AbortSignal,
+  options: { fallback?: boolean; signal?: AbortSignal } = {},
 ): Promise<PresignedUrl> {
-  return apiRequest<PresignedUrl>(`/projects/${projectId}/main-photo`, { signal })
+  return apiRequest<PresignedUrl>(`/projects/${projectId}/main-photo`, {
+    query: options.fallback ? { fallback: true } : {},
+    signal: options.signal,
+  })
 }
 
 // ------------------------------------------------------------------ images
@@ -191,7 +219,7 @@ export function uploadProjectImages(
  */
 export function listProjectDefects(
   projectId: string,
-  query: PaginationQuery = {},
+  query: DefectListQuery = {},
   signal?: AbortSignal,
 ): Promise<Page<Defect>> {
   return apiRequest<Page<Defect>>(`/projects/${projectId}/defects`, {
@@ -209,35 +237,114 @@ export function listAllProjectDefects(
 }
 
 /**
- * `PATCH /projects/{id}/defects/{defectId}` - the human-in-the-loop step.
+ * Every detection on one frame, following the pagination to the last page.
  *
- * `true` records that an inspector confirmed the detection, `false` returns it
- * to the review queue. Returns the updated defect, so the caller can replace
- * its copy instead of guessing at the new state.
+ * The workspace uses this instead of :func:`listAllProjectDefects`: a project
+ * can hold thousands of detections, while the inspector only needs the frame
+ * currently on screen.
  */
-export function setDefectVerified(
+export function listAllFrameDefects(
+  projectId: string,
+  imageId: string,
+  signal?: AbortSignal,
+): Promise<Defect[]> {
+  return apiRequestAllPages<Defect>(
+    `/projects/${projectId}/defects`,
+    { image_id: imageId },
+    { signal },
+  )
+}
+
+/**
+ * `PATCH /projects/{id}/defects/{defectId}` - write the note about this damage.
+ *
+ * An empty string clears it. The server stores the text on every detection of
+ * the same object, so the 2D reviewer, the 3D page and the report all read one
+ * comment - the caller only has to send it once.
+ */
+export function setDefectComment(
   projectId: string,
   defectId: string,
-  isVerified: boolean,
+  comment: string,
 ): Promise<Defect> {
   return apiRequest<Defect>(`/projects/${projectId}/defects/${defectId}`, {
     method: 'PATCH',
-    body: { is_verified: isVerified },
+    body: { comment },
   })
 }
 
 /**
- * `DELETE /projects/{id}/defects/{defectId}` - drop a detection or a drawn mask.
+ * `POST /projects/{id}/defects/batch` - every edit of one user action, at once.
  *
- * The delete mode of the annotation tools: a false positive, or a shape the
- * inspector drew by mistake, leaves the record entirely rather than being kept
- * as a hidden row that would still count towards the project's statistics.
+ * One transaction and at most one 3D re-mapping per action, however many
+ * detection rows the object on screen is made of; and the unit undo/redo works
+ * in. The response lists the rows updated or created in operation order.
  */
-export function deleteDefect(projectId: string, defectId: string): Promise<void> {
-  return apiRequest<void>(`/projects/${projectId}/defects/${defectId}`, { method: 'DELETE' })
+export function applyDefectBatch(
+  projectId: string,
+  operations: DefectBatchOperation[],
+): Promise<DefectBatchResponse> {
+  return apiRequest<DefectBatchResponse>(`/projects/${projectId}/defects/batch`, {
+    method: 'POST',
+    body: { operations },
+  })
+}
+
+// ------------------------------------------------------------------- report
+/**
+ * `GET /projects/{id}/report` - the inspection document.
+ *
+ * One request for the whole report: the project, its totals and every mapped
+ * defect with the frame that shows it best. A project without a 3D model is a
+ * 404 - the report places its entries on the building, and there is nothing to
+ * place them on yet.
+ */
+export function getProjectReport(
+  projectId: string,
+  signal?: AbortSignal,
+): Promise<ProjectReport> {
+  return apiRequest<ProjectReport>(`/projects/${projectId}/report`, { signal })
+}
+
+/**
+ * `POST /projects/{id}/report.pdf` - the same document, printed server-side.
+ *
+ * Returned as a `Blob` because the bytes carry the bearer token: the URL cannot
+ * be handed to an `<a href>` the way a photo can. A POST because it carries the
+ * stills of the building this page drew (`views`, group id -> data URI), which
+ * the PDF prints so it shows the same view; `tz` is the zone dates are printed in.
+ */
+export function downloadProjectReport(
+  projectId: string,
+  options: { lang: string; tz: string; views: Record<string, string> },
+  signal?: AbortSignal,
+): Promise<Blob> {
+  return apiRequestBlob(`/projects/${projectId}/report.pdf`, {
+    method: 'POST',
+    body: options,
+    signal,
+  })
 }
 
 // ------------------------------------------------------------- 3D model
+/**
+ * `GET /projects/{id}/model3d/defects/{groupId}/best-photo` - the frame that
+ * shows one 3D defect best.
+ *
+ * The server picks the source mask covering the largest share of its frame,
+ * so "show me this defect" opens the photo where it is actually inspectable.
+ * The answer is an ordinary defect row: signed frame URL plus the mask, which
+ * the 3D page draws with the 2D reviewer's overlay.
+ */
+export function getProjectDefectPhoto(
+  projectId: string,
+  groupId: string,
+): Promise<Defect> {
+  return apiRequest<Defect>(
+    `/projects/${projectId}/model3d/defects/${groupId}/best-photo`,
+  )
+}
+
 /**
  * `GET /projects/{id}/model3d` - the newest reconstruction plus a signed URL.
  *
@@ -250,6 +357,23 @@ export function getProjectModel3D(
   signal?: AbortSignal,
 ): Promise<ProjectModel3D> {
   return apiRequest<ProjectModel3D>(`/projects/${projectId}/model3d`, { signal })
+}
+
+/**
+ * `GET /projects/{id}/model3d/defects` - the projected patches grouped by
+ * physical defect.
+ *
+ * An empty group list is a normal answer; the page still renders the bare mesh.
+ * The response is a small indexed triangle set, not the full building mesh, so
+ * it is fetched alongside `getProjectModel3D` rather than baked into the GLB.
+ */
+export function getProjectModel3DDefects(
+  projectId: string,
+  signal?: AbortSignal,
+): Promise<ProjectDefectGroups3D> {
+  return apiRequest<ProjectDefectGroups3D>(`/projects/${projectId}/model3d/defects`, {
+    signal,
+  })
 }
 
 /**
@@ -275,33 +399,6 @@ export function buildProjectModel3D(
 }
 
 /**
- * `POST /projects/{id}/model3d/mesh` - store the mesh this page just rebuilt.
- *
- * The 3D page runs photogrammetry itself, so the finished `.glb` exists in the
- * tab's memory and nowhere else until it is handed over here. Storing it is
- * what makes the model outlive the page: without it a reload finds no model and
- * offers to reconstruct the building again.
- *
- * Multipart with a single `file` part, named for the asset ODM wrote - the
- * server derives the object key from the project id and ignores this name, so
- * it is documentation rather than a claim. The response is the registered
- * model with a fresh signed URL.
- */
-export function uploadProjectModel3D(
-  projectId: string,
-  glb: Blob,
-  signal?: AbortSignal,
-): Promise<ProjectModel3D> {
-  const form = new FormData()
-  form.append('file', glb, 'odm_textured_model_geo.glb')
-  return apiRequest<ProjectModel3D>(`/projects/${projectId}/model3d/mesh`, {
-    method: 'POST',
-    form,
-    signal,
-  })
-}
-
-/**
  * `POST /projects/{id}/start-processing` - queue every pending frame.
  *
  * Called once, after the last chunk. Idempotent from the caller's point of
@@ -314,6 +411,18 @@ export function uploadProjectModel3D(
  * stopped run handed back. There is deliberately no separate resume endpoint -
  * one path queues work, so there is one place to get that order right.
  */
+/**
+ * `POST /projects/{id}/retry-failed` - analyse the project's failed frames again.
+ *
+ * The server queues them without rebuilding the 3D model; 409 means frames of
+ * the project are being analysed right now.
+ */
+export function retryFailedFrames(projectId: string): Promise<RetryFailedResponse> {
+  return apiRequest<RetryFailedResponse>(`/projects/${projectId}/retry-failed`, {
+    method: 'POST',
+  })
+}
+
 export function startProjectProcessing(
   projectId: string,
   signal?: AbortSignal,

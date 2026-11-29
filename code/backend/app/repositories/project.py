@@ -40,6 +40,22 @@ class ProjectRepository(BaseRepository[Project]):
     def count_by_owner(self, owner_id: uuid.UUID) -> int:
         return self.count(user_id=owner_id)
 
+    def name_taken(
+        self,
+        owner_id: uuid.UUID,
+        name: str,
+        *,
+        exclude_id: uuid.UUID | None = None,
+    ) -> bool:
+        """Whether the owner already has a project with this exact name."""
+        statement = select(Project.id).where(
+            Project.user_id == owner_id,
+            Project.name == name,
+        )
+        if exclude_id is not None:
+            statement = statement.where(Project.id != exclude_id)
+        return self.session.execute(statement.limit(1)).first() is not None
+
     def get_many_any_owner(
         self,
         *,

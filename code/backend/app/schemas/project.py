@@ -92,7 +92,7 @@ class ProjectStats(BaseModel):
     """Aggregates over one project's frames and their defects.
 
     The project rows themselves carry no counters, so the dashboard grid would
-    otherwise need one request per card. These are computed with three grouped
+    otherwise need one request per card. These are computed with four grouped
     queries for a whole page of projects (see ``ProjectService.stats_for``).
 
     ``total_defects`` and ``verified_defects`` count *objects* - one crack on one
@@ -112,6 +112,25 @@ class ProjectStats(BaseModel):
     total_defects: int = 0
     #: Number of those objects the reviewer confirmed, whole objects only.
     verified_defects: int = 0
+    #: Physical defects on the project's active 3D model: one per patch the
+    #: cross-frame grouping produced, so six photos of one crack read as one
+    #: defect. Null when the project has no 3D grouping to report (no model, or
+    #: no verified masks), which is what lets a caller fall back to the
+    #: per-frame object count above.
+    model3d_defects: int | None = None
+    #: Whether the project has at least one reconstructed mesh (a ``models_3d``
+    #: row). The dashboard's 3D badge needs to tell "ready" from "never built",
+    #: and ``model3d_defects`` cannot: a model with no verified masks mapped onto
+    #: it has no groups, so that count stays null for a model that does exist.
+    has_model3d: bool = False
+    #: Frames whose defects were fabricated by the synthetic fallback. Above
+    #: zero, the workspace shows a red "demo mode" banner: those results are not
+    #: model output.
+    synthetic_images: int = 0
+    #: Project-wide object totals per class, so the workspace can show its class
+    #: badges without loading every detection in the project.
+    crack_defects: int = 0
+    spalling_defects: int = 0
 
 
 class ProjectRead(ProjectBase):

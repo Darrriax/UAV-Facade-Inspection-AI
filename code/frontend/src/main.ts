@@ -4,10 +4,10 @@
  * The bootstrap is an async function rather than top-level code, and the ordering
  * inside it matters:
  *
- * 1. `app.use(i18n)` before mounting. The locale is resolved from storage and
- *    the browser inside the i18n module, so installing it here is what makes
- *    the first paint appear in the reader's language instead of flashing
- *    English; `applyDocumentLanguage()` puts the same value on `<html lang>`,
+ * 1. `app.use(i18n)` before mounting. The locale is resolved from storage
+ *    (else the Ukrainian default) inside the i18n module, so installing it here
+ *    is what makes the first paint appear in the reader's language instead of
+ *    flashing another; `applyDocumentLanguage()` puts the same value on `<html lang>`,
  *    which `index.html` can only guess at statically.
  * 2. `setUnauthorizedHandler()` - the HTTP layer has no store and no router of
  *    its own, so the "your session ended" reaction is wired here, where both

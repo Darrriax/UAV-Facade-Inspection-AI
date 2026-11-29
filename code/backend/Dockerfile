@@ -28,6 +28,28 @@ RUN pip install --upgrade pip && pip install -r requirements.txt
 # ------------------------------------------------------------------------ api
 FROM base AS api
 
+# The inspection report is printed from HTML by headless Chromium (Playwright).
+# `--with-deps` installs the shared libraries the browser links against, and the
+# browsers path is set explicitly because the default lives under /root - which
+# the non-root runtime user cannot read. Only the API needs this: the worker
+# never renders a document.
+#
+# libatomic1 is installed first, on its own, because Playwright's CLI is a Node
+# binary that will not even start without it - python:3.12-slim does not ship it,
+# and `--with-deps` (which would pull Chrome's system libraries) cannot run until
+# the CLI itself does. Verified by running both steps in the api container.
+#
+# fonts-dejavu-core is the font the report's stylesheet names: without it
+# Chromium picks whatever fallback the image happens to have, and the PDF's look
+# (and its Cyrillic glyphs) would depend on that.
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libatomic1 fonts-dejavu-core \
+    && rm -rf /var/lib/apt/lists/* \
+    && playwright install --with-deps chromium \
+    && rm -rf /var/lib/apt/lists/* \
+    && chmod -R a+rX /ms-playwright
+
 COPY . .
 RUN useradd --create-home --uid 1000 appuser \
     && chown -R appuser:appuser /app

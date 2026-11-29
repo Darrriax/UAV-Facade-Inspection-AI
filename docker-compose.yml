@@ -80,7 +80,7 @@ x-app-common: &app-common
     # Inference parameters tuned experimentally on the trained checkpoint, and
     # repeated here so the containers get them even when no `.env` is present.
     # They are NOT Ultralytics' defaults (0.25 / 0.5) - do not "fix" them.
-    YOLO_CONFIDENCE_THRESHOLD: ${YOLO_CONFIDENCE_THRESHOLD:-0.01}
+    YOLO_CONFIDENCE_THRESHOLD: ${YOLO_CONFIDENCE_THRESHOLD:-0.25}
     YOLO_IOU_THRESHOLD: ${YOLO_IOU_THRESHOLD:-0.7}
     YOLO_IMAGE_SIZE: ${YOLO_IMAGE_SIZE:-1280}
     YOLO_RETINA_MASKS: ${YOLO_RETINA_MASKS:-true}

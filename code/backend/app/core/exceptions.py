@@ -28,6 +28,19 @@ class ValidationError(DomainError):
     """The request is well-formed but semantically invalid."""
 
 
+class FieldValidationError(DomainError):
+    """A business rule about one request field, reported like a schema error.
+
+    Rendered as a FastAPI-style 422 item (``type``, ``loc``, ``msg``), so the
+    client translates it by ``type`` exactly as it does Pydantic's own errors.
+    """
+
+    def __init__(self, field: str, error_type: str, message: str) -> None:
+        super().__init__(message)
+        self.field = field
+        self.error_type = error_type
+
+
 class AuthenticationError(DomainError):
     """Credentials are missing, malformed or expired -> 401."""
 
@@ -38,3 +51,11 @@ class PermissionDeniedError(DomainError):
 
 class StorageError(DomainError):
     """The object store is unreachable or rejected the operation."""
+
+
+class ReportRenderError(DomainError):
+    """The PDF renderer (headless Chromium) is missing or failed to start.
+
+    A deployment problem rather than a bad request, and not the same as an
+    unreachable object store - so it gets its own message and its own 503.
+    """
