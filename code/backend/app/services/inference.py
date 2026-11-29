@@ -80,9 +80,6 @@ class DetectedDefect:
     defect_class: DefectClass
     confidence: float
     rings: list[list[dict[str, float]]]
-    #: The unfiltered YOLO rings, kept for debugging once ``rings`` has been
-    #: intersected with the facade. None when no facade filter ran.
-    raw_rings: list[list[dict[str, float]]] | None = None
 
     def as_row(self, image_id: Any) -> dict[str, Any]:
         return {
@@ -93,7 +90,6 @@ class DetectedDefect:
             "predicted_class": self.defect_class,
             "confidence_score": self.confidence,
             "mask_polygon": self.rings,
-            "raw_mask_polygon": self.raw_rings,
             "is_verified": False,
         }
 

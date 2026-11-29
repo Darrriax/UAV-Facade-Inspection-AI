@@ -75,7 +75,7 @@ export class ApiError extends Error {
   /**
    * FastAPI 422 details keyed by field name, ready to bind onto a form.
    *
-   * The location is `["body", "country"]` (sometimes with list indices); the
+   * The location is `["body", "phone_number"]` (sometimes with list indices); the
    * last string element is the field the user can actually fix.
    */
   get fieldErrors(): Record<string, string> {

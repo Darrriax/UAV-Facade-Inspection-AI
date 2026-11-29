@@ -6,13 +6,29 @@ import uuid
 from collections.abc import Sequence
 
 from sqlalchemy import func, select
+from sqlalchemy.orm import selectinload
 
-from app.db.models import DefectGroup3D, Model3D
+from app.db.models import DefectGroup3D, DefectMap3D, Model3D
 from app.repositories.base import BaseRepository
 
 
+def _source_count():
+    """Correlated ``COUNT(*)`` of a group's source masks, for ordering in SQL."""
+    return (
+        select(func.count())
+        .select_from(DefectMap3D)
+        .where(DefectMap3D.group_id == DefectGroup3D.id)
+        .correlate(DefectGroup3D)
+        .scalar_subquery()
+    )
+
+
 class DefectGroup3DRepository(BaseRepository[DefectGroup3D]):
-    """Read the groups the worker projected onto one mesh."""
+    """Read the groups the worker projected onto one mesh.
+
+    Every read loads the groups' source links (`DefectMap3D`) in one extra
+    query, because ``source_defect_ids`` and ``source_count`` are read from them.
+    """
 
     model = DefectGroup3D
 
@@ -27,9 +43,10 @@ class DefectGroup3DRepository(BaseRepository[DefectGroup3D]):
         statement = (
             select(DefectGroup3D)
             .where(DefectGroup3D.model_3d_id == model_3d_id)
+            .options(selectinload(DefectGroup3D.defect_maps))
             .order_by(
                 DefectGroup3D.defect_class,
-                DefectGroup3D.source_count.desc(),
+                _source_count().desc(),
                 DefectGroup3D.id,
             )
         )
@@ -43,9 +60,13 @@ class DefectGroup3DRepository(BaseRepository[DefectGroup3D]):
         Scoped by model as well as by id: the id alone would let a caller read a
         patch from another project's mesh.
         """
-        statement = select(DefectGroup3D).where(
-            DefectGroup3D.id == group_id,
-            DefectGroup3D.model_3d_id == model_3d_id,
+        statement = (
+            select(DefectGroup3D)
+            .where(
+                DefectGroup3D.id == group_id,
+                DefectGroup3D.model_3d_id == model_3d_id,
+            )
+            .options(selectinload(DefectGroup3D.defect_maps))
         )
         return self.session.execute(statement).scalar_one_or_none()
 

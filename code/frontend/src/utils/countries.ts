@@ -24,8 +24,8 @@ export interface CountryOption {
  * The codes offered in the picker.
  *
  * A curated set rather than every ISO region: the list stays scannable, and a
- * missing country is a one-line addition. The API still accepts any valid
- * alpha-2 code, so nothing beyond this list is ever rejected on the server.
+ * missing country is a one-line addition. Only the phone field's dial-code
+ * picker uses it: the profile itself stores no country.
  */
 const COUNTRY_CODES = [
   'AT', 'AU', 'BE', 'BG', 'BR', 'CA', 'CH', 'CN', 'CY', 'CZ',
@@ -88,7 +88,7 @@ const DIAL_CODES: Record<(typeof COUNTRY_CODES)[number], string> = {
   US: '+1',
 }
 
-/** The fallback for a profile whose country is empty or not in the list. */
+/** The dial-code country preselected when a phone number has no known prefix. */
 export const DEFAULT_PHONE_COUNTRY = 'UA'
 
 /** One `Intl.DisplayNames` instance per locale, built lazily. */
@@ -179,7 +179,7 @@ export function splitPhoneNumber(
   if (value === '') return { countryCode: fallback, nationalNumber: '' }
   if (!value.startsWith('+')) return { countryCode: fallback, nationalNumber: value }
 
-  // Prefer the profile's own country when its code matches, so a US profile
+  // Prefer the fallback country when its code matches, so a fallback of US
   // with a +1 number keeps US rather than picking the first +1 entry.
   const fallbackDial = dialCodeFor(fallback)
   if (fallbackDial !== '' && value.startsWith(fallbackDial)) {

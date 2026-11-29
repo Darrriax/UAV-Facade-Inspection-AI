@@ -3,8 +3,13 @@
 Entity graph (all FKs are ON DELETE CASCADE, PostgreSQL native enums for the
 closed value sets)::
 
-    User 1─┬─* Project 1─┬─* InspectionImage 1──* Defect 1──* DefectMap3D
-           │             └─* Model3D        1──────────────*
+    User 1──* Project 1─┬─* InspectionImage 1──* Defect 1──*┐
+                        │                                  DefectMap3D
+                        └─* Model3D 1──* DefectGroup3D 1──*┘
+
+``DefectMap3D`` is a pure association table (defect <-> 3D group): which 2D
+masks a physical defect on the mesh was built from. A group's source list and
+source count are read from it, not stored a second time on the group.
 
 Identifiers are UUIDv4 (client-visible, non-enumerable, safe to expose in URLs
 and S3 object keys). ``gen_random_uuid()`` is built into PostgreSQL >= 13, so
@@ -307,9 +312,6 @@ class InspectionImage(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         nullable=False,
         index=True,
     )
-    #: Outline of the building facade in normalised [0, 1] coordinates, as a
-    #: ring of {x, y} points. NULL when the frame has not been segmented.
-    facade_polygon: Mapped[list[list[dict[str, float]]] | None] = mapped_column(JSONB, nullable=True)
     #: The frame's camera as its photo metadata describes it (GPS position,
     #: absolute altitude, gimbal yaw/pitch/roll, 35 mm focal length, size), read
     #: once from the file's EXIF/XMP and kept here, so a 3D re-mapping does not
@@ -384,12 +386,6 @@ class Defect(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     mask_polygon: Mapped[list[list[dict[str, float]]] | None] = mapped_column(
         JSONB, nullable=True
     )
-    #: The unfiltered YOLO mask, before the facade intersection. Kept beside
-    #: ``mask_polygon`` (the filtered, reviewable mask) for debugging. NULL for
-    #: rows written before facade filtering.
-    raw_mask_polygon: Mapped[list[list[dict[str, float]]] | None] = mapped_column(
-        JSONB, nullable=True
-    )
     is_verified: Mapped[bool] = mapped_column(
         Boolean,
         default=False,
@@ -449,11 +445,6 @@ class Model3D(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         cascade="all, delete-orphan",
         passive_deletes=True,
     )
-    defect_maps: Mapped[list[DefectMap3D]] = relationship(
-        back_populates="model_3d",
-        cascade="all, delete-orphan",
-        passive_deletes=True,
-    )
 
 
 class DefectGroup3D(UUIDPrimaryKeyMixin, TimestampMixin, Base):
@@ -462,10 +453,15 @@ class DefectGroup3D(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     The 2D detector (and a human drawing a mask) reports the same damage once
     per frame. This table is the *cross-frame* grouping: a crack marked on six
     photos is one row here, with the union of the surface triangles those
-    masks project onto. ``source_defect_ids`` keeps the provenance, while
-    ``vertices``/``faces`` are a small self-contained triangle patch in the
-    mesh's local coordinate frame - the viewer can draw it without loading the
-    full mesh again.
+    masks project onto. ``vertices``/``faces`` are a small self-contained
+    triangle patch in the mesh's local coordinate frame - the viewer can draw it
+    without loading the full mesh again.
+
+    The provenance (which 2D defect rows the patch was built from) lives in
+    :class:`DefectMap3D`, one row per source mask. ``source_defect_ids`` and
+    ``source_count`` are read from those rows rather than stored here as a JSON
+    list and a counter: a stored copy kept the ids of masks deleted later and a
+    count that no longer matched them.
     """
 
     __tablename__ = "defect_groups_3d"
@@ -483,13 +479,11 @@ class DefectGroup3D(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     center_x: Mapped[float] = mapped_column(Float, nullable=False)
     center_y: Mapped[float] = mapped_column(Float, nullable=False)
     center_z: Mapped[float] = mapped_column(Float, nullable=False)
-    source_count: Mapped[int] = mapped_column(Integer, nullable=False)
-    #: JSON arrays of [x, y, z] and [i, j, k], in the .glb's local frame.
+    #: JSON arrays of [x, y, z] and [i, j, k], in the .glb's local frame. A
+    #: triangle patch is one opaque geometry the viewer draws as a whole, never
+    #: queried by vertex, so it is a value of the group and not a table of rows.
     vertices: Mapped[list[list[float]]] = mapped_column(JSONB, nullable=False)
     faces: Mapped[list[list[int]]] = mapped_column(JSONB, nullable=False)
-    #: IDs of the defect rows (from one or more frames) that produced this
-    #: patch. Strings rather than UUIDs because JSONB has no UUID scalar.
-    source_defect_ids: Mapped[list[str]] = mapped_column(JSONB, nullable=False)
 
     model_3d: Mapped[Model3D] = relationship(back_populates="defect_groups")
     defect_maps: Mapped[list[DefectMap3D]] = relationship(
@@ -498,44 +492,38 @@ class DefectGroup3D(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         passive_deletes=True,
     )
 
+    @property
+    def source_defect_ids(self) -> list[uuid.UUID]:
+        """IDs of the 2D defect rows (from one or more frames) behind this patch."""
+        return [link.defect_id for link in self.defect_maps]
 
-class DefectMap3D(UUIDPrimaryKeyMixin, TimestampMixin, Base):
-    """Spatial localization of one defect on one 3D model.
+    @property
+    def source_count(self) -> int:
+        """How many source masks this physical defect was built from."""
+        return len(self.defect_maps)
 
-    A defect may legitimately appear at several spots on the mesh (a crack that
-    spans two facets), hence the join table is 2D: it is the result of the
-    photogrammetry -> mesh projection step, not a plain FK.
+
+class DefectMap3D(Base):
+    """Association of one 2D defect row with the 3D group it was projected into.
+
+    Written by the 2D -> 3D mapping pass, one row per source mask of a group.
+    The model is the group's (``group.model_3d_id``), so it is not repeated
+    here, and the composite key keeps a mask from being linked to one group
+    twice.
     """
 
     __tablename__ = "defect_maps_3d"
 
+    group_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("defect_groups_3d.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
     defect_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("defects.id", ondelete="CASCADE"),
-        nullable=False,
+        primary_key=True,
+        # "Which groups is this mask in" - the reverse of the key's order.
         index=True,
     )
-    model_3d_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("models_3d.id", ondelete="CASCADE"),
-        nullable=False,
-        index=True,
-    )
-    #: The physical defect this localization belongs to. NULL for rows written
-    #: before cross-frame grouping existed; a new mapping pass fills it.
-    group_id: Mapped[uuid.UUID | None] = mapped_column(
-        ForeignKey("defect_groups_3d.id", ondelete="CASCADE"),
-        nullable=True,
-        index=True,
-    )
-    point_x: Mapped[float] = mapped_column(Float, nullable=False)
-    point_y: Mapped[float] = mapped_column(Float, nullable=False)
-    point_z: Mapped[float] = mapped_column(Float, nullable=False)
 
     defect: Mapped[Defect] = relationship(back_populates="maps_3d")
-    model_3d: Mapped[Model3D] = relationship(back_populates="defect_maps")
-    group: Mapped[DefectGroup3D | None] = relationship(back_populates="defect_maps")
-
-    __table_args__ = (
-        # 3D viewer loads every marker for a model; also serves the reverse
-        # "which defects sit on this model" check.
-        Index("ix_defect_maps_3d_model_3d_id_defect_id", "model_3d_id", "defect_id"),
-    )
+    group: Mapped[DefectGroup3D] = relationship(back_populates="defect_maps")
