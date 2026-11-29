@@ -7,10 +7,11 @@
  * reason a mutation is allowed.
  */
 
-import type { Router } from 'vue-router'
+import { watch } from 'vue'
+import type { RouteLocationNormalized, Router } from 'vue-router'
 
+import { i18n } from '@/i18n'
 import { useAuthStore } from '@/stores/auth'
-import { APP_NAME } from '@/utils/app'
 
 import { ROUTE_NAMES } from './routes/names'
 
@@ -54,8 +55,23 @@ export function installGuards(router: Router): void {
     return true
   })
 
-  router.afterEach((to) => {
-    const title = to.meta.title
-    document.title = title ? `${title} · ${APP_NAME}` : APP_NAME
-  })
+  router.afterEach((to) => applyDocumentTitle(to))
+
+  // The title is text like any other on the screen, so a language switch must
+  // reach it too - without this the tab kept the old language until the next
+  // navigation.
+  watch(i18n.global.locale, () => applyDocumentTitle(router.currentRoute.value))
+}
+
+/**
+ * `<page> · <app name>` in the active language.
+ *
+ * Read from the global composer rather than `useI18n()`: a guard runs outside
+ * any component's `setup`, where the composable is not available.
+ */
+function applyDocumentTitle(route: RouteLocationNormalized): void {
+  const { t } = i18n.global
+  const appName = t('app.name')
+  const key = route.meta.titleKey
+  document.title = key ? `${t(key)} · ${appName}` : appName
 }

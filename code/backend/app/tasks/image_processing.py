@@ -12,17 +12,17 @@ short phases, each with its own session:
 3. inference  - CPU/GPU only, no session
 4. persist    - one small transaction *per frame*, so frame 70 failing cannot
                 roll back the 69 that succeeded
-5. 3D model   - NodeODM + upload, no session; a short session at the end only to
-                register the finished mesh
+5. 3D model   - not run here: once the analysis is done, ``build_model3d_task``
+                is queued and runs as its own task, after this one has finished
 
 Ordering on the failure side is deliberate too: analysis results are the
-thesis's primary output, so the optional 3D step is attempted only after the
+thesis's primary output, so the optional 3D step is queued only after the
 detections are safely committed, and its failure never marks the frames failed.
 
 Rebuilding the 3D model
 -----------------------
-The module exposes a *second* task, ``build_model3d_task``, which reconstructs a
-model from frames the project already holds. It exists because the 3D phase below
+A *second* task, ``build_model3d_task`` (in ``app.tasks.model3d_build_task``),
+reconstructs a model from frames the project already holds. It exists because the 3D phase below
 is reachable only from a run that claimed frames: an interrupted reconstruction
 leaves every frame ``completed``, so the analysis task returns before it ever
 reaches NodeODM and the project could never get its model. The rebuild task
@@ -42,11 +42,20 @@ going to look at has to read as done, not as awaiting work. The frames are still
 downloaded, the reconstruction being built from those same files, and the 3D step
 then runs exactly as it does with detection on.
 
+Inference chunks
+----------------
+Detection runs in a child process per chunk of ``INFERENCE_CHUNK_SIZE`` frames,
+not per frame. The child loads and fuses the checkpoint once; frames inside the
+chunk are still detected independently, and a per-frame failure comes back as a
+result instead of sinking the chunk. The stop flag is checked at chunk
+boundaries, so a frame already in flight finishes and the next chunk is never
+started.
+
 Stopping
 --------
 ``projects.processing_stopped_at`` is the stop signal, and this module is the
 only thing that reads it as one. It is checked *cooperatively* - before the
-claim, between downloads, before every frame, before the 3D step and on every
+claim, between downloads, before every chunk, before the 3D step and on every
 NodeODM status poll - because the alternative (revoking or killing the task)
 would discard a frame mid-inference and leave the batch half-stateful. On a stop,
 the frames the run never reached go back to ``pending``, which is what makes
@@ -56,29 +65,36 @@ queues a task that claims exactly those frames.
 
 from __future__ import annotations
 
-import logging
 import shutil
 import tempfile
 import uuid
-from collections.abc import Callable
+from collections.abc import Sequence
 from pathlib import Path
 
 from celery.utils.log import get_task_logger
-from sqlalchemy import select
 
 from app.core.config import settings
 from app.core.storage import get_image_storage
 from app.db.database import SessionLocal
-from app.db.models import InspectionImage, Project
+from app.db.models import InspectionImage
 from app.repositories.project import ProjectRepository
-from app.services.image import ImageService
-from app.services.inference import DetectedDefect, InferenceService
-from app.services.model3d import Model3DService
-from app.services.photogrammetry import PhotogrammetryService
-from app.services.project import ProjectService
+from app.services.camera_pitch import (
+    SKIPPED_BY_PITCH,
+    outside_facade_tolerance,
+    read_gimbal_pitch,
+)
+from app.services.image import ImageService as _ImageService
+from app.services.inference import DetectedDefect, detect_many_in_subprocess
 from app.tasks.celery_app import BUILD_MODEL3D_TASK, PROCESS_IMAGES_TASK, celery_app
+from app.tasks.model3d_build_task import _download, _stop_requested
 
 logger = get_task_logger(__name__)
+
+
+def _image_service(session) -> _ImageService:
+    """Build the image service with its storage; the one place this module wires it."""
+    return _ImageService(session, get_image_storage())
+
 
 #: How often the download phase asks whether a stop was requested.
 #:
@@ -86,14 +102,28 @@ logger = get_task_logger(__name__)
 #: waits behind a large batch without turning the loop into a query per frame.
 STOP_CHECK_INTERVAL = 25
 
+#: Frames per inference child. One child loads and fuses the checkpoint once, so
+#: grouping frames amortises interpreter/model startup; keeping the group small
+#: bounds the YOLO mask memory the child holds until it exits.
+INFERENCE_CHUNK_SIZE = 4
+
 
 @celery_app.task(bind=True, name=PROCESS_IMAGES_TASK)
-def process_images_task(self, project_id: str) -> dict[str, object]:
+def process_images_task(
+    self, project_id: str, build_model3d: bool = True
+) -> dict[str, object]:
     """Analyse every pending frame of a project and optionally build a 3D model.
 
     ``project_id`` travels as a string on purpose: Celery's JSON serializer
     cannot encode ``uuid.UUID``, so passing one would fail at publish time
     rather than in the worker.
+
+    ``build_model3d=False`` is the retry of failed frames
+    (``POST /projects/{id}/retry-failed``): it re-analyses a handful of frames of
+    a project that usually has its model already, and the build would rebuild
+    that whole model - hours of NodeODM - from the same frames it was made of.
+    The frames were already handed to NodeODM when they failed detection (a
+    reconstruction reads every stored frame), so skipping it loses nothing.
     """
     logger.info("Processing started for project %s", project_id)
 
@@ -128,7 +158,7 @@ def process_images_task(self, project_id: str) -> dict[str, object]:
                 "status_breakdown": _status_breakdown(parsed_project_id),
             }
 
-        images = ImageService(session)
+        images = _image_service(session)
         claimed = images.claim_pending(parsed_project_id)
         if not claimed:
             # Nothing is pending - but that does not mean nothing is left. A run
@@ -222,22 +252,11 @@ def process_images_task(self, project_id: str) -> dict[str, object]:
             )
 
         # ------------------------------------------------------------ phase 3
-        # Constructed only when this project asks for it: building it loads the
-        # checkpoint (or decides it is missing), and a 3D-only project pays for
-        # neither - not the memory, and not the warning about synthetic output
-        # for detections it was never going to store.
-        service: InferenceService | None = None
-        if detect_defects:
-            service = InferenceService()
-            synthetic_mode = service.is_synthetic
-            if synthetic_mode:
-                logger.warning(
-                    "Project %s: running in SYNTHETIC mode (%s). Detections are "
-                    "fabricated and must not be used for accuracy evaluation.",
-                    project_id,
-                    service.unavailable_reason,
-                )
-        else:
+        # The parent does not load the checkpoint. Each chunk's child loads it
+        # once and fuses it; loading a second copy here only pinned memory and
+        # delayed the first frame without helping any inference. Synthetic mode
+        # is reported back by the child in its per-frame results.
+        if not detect_defects:
             logger.info(
                 "Project %s: defect detection is off; %d frame(s) will be marked "
                 "analysed without running the detector",
@@ -250,45 +269,139 @@ def process_images_task(self, project_id: str) -> dict[str, object]:
         #: `pending` if the run stops; a frame that failed keeps that status,
         #: because re-running it is a decision for the user, not for a stop.
         handled: set[uuid.UUID] = set()
+        pitch_skipped = 0
 
-        for image_id, path in downloaded.items():
-            # Checked per frame, not per batch: this is the loop a stop has to
-            # interrupt, and one primary-key read is nothing next to the seconds
-            # of inference that follow it. A frame in flight always finishes - the
-            # model is loaded once and killing mid-detect would waste it.
+        downloaded_items = list(downloaded.items())
+        for start in range(0, len(downloaded_items), INFERENCE_CHUNK_SIZE):
+            # A chunk is the unit that cannot be interrupted once its child has
+            # started. Checking here lets a stop wait at most one chunk while the
+            # frames currently being inferred still finish.
             if _stop_requested(parsed_project_id):
                 stopped = True
                 break
 
-            if service is None:
-                # Detection is off: nothing to infer and nothing to store, but the
-                # frame still has to leave `processing` - and leave it as
-                # *analysed*, which is what the progress screen and the project
-                # badge read. No rows are written, so the frame carries no mask.
-                if _mark_completed(image_id):
-                    counts["completed"] += 1
-                else:
+            chunk = downloaded_items[start : start + INFERENCE_CHUNK_SIZE]
+            to_detect: list[tuple[uuid.UUID, Path]] = []
+            for image_id, path in chunk:
+                if not _frame_is_readable(path):
+                    # Checked before anything else: the detector did not raise on
+                    # a file that is not an image - it returned no detections, and
+                    # such a frame used to be reported as analysed and clean.
+                    logger.error("Project %s: %s is not a readable image", project_id, path.name)
                     counts["failed"] += 1
-                handled.add(image_id)
+                    _mark_failed(image_id, "the file is not a readable image")
+                    handled.add(image_id)
+                    continue
+
+                if not detect_defects:
+                    # Detection is off: nothing to infer and nothing to store, but
+                    # the frame still has to leave `processing` - and leave it as
+                    # *analysed*, which is what the progress screen and the
+                    # project badge read. No rows are written, so the frame
+                    # carries no mask.
+                    if _mark_completed(image_id):
+                        counts["completed"] += 1
+                    else:
+                        counts["failed"] += 1
+                    handled.add(image_id)
+                    continue
+
+                pitch = read_gimbal_pitch(path)
+                skipped = outside_facade_tolerance(pitch, settings.FACADE_PITCH_TOLERANCE_DEG)
+                # Recorded either way, so a frame re-analysed after a retry does
+                # not keep a stale "skipped" mark.
+                _record_pitch(image_id, pitch, SKIPPED_BY_PITCH if skipped else None)
+                if skipped:
+                    # Tilted beyond the facade tolerance (a 3D pass, or nadir):
+                    # the frame never reaches the detector, but it stays in
+                    # `downloaded`, so NodeODM still gets it for the 3D model.
+                    # Its status is `completed` as before; the reason column is
+                    # what tells it apart from an analysed, clean frame.
+                    pitch_skipped += 1
+                    logger.info(
+                        "Project %s: %s pitch %.1f is beyond +-%.0f; skipped detection",
+                        project_id,
+                        path.name,
+                        pitch,
+                        settings.FACADE_PITCH_TOLERANCE_DEG,
+                    )
+                    if _mark_completed(image_id):
+                        counts["completed"] += 1
+                    else:
+                        counts["failed"] += 1
+                    handled.add(image_id)
+                    continue
+
+                to_detect.append((image_id, path))
+
+            if not to_detect:
                 continue
 
             try:
-                detections = service.detect(path, seed=str(image_id))
-            except Exception as exc:  # noqa: BLE001 - per-frame isolation
-                logger.exception("Project %s: inference failed for %s", project_id, path.name)
-                counts["failed"] += 1
-                _mark_failed(image_id, f"inference failed: {exc}")
+                results = detect_many_in_subprocess(
+                    [(path, str(image_id)) for image_id, path in to_detect]
+                )
+            except Exception as exc:  # noqa: BLE001 - one bad chunk must not sink the batch
+                logger.exception(
+                    "Project %s: inference chunk failed for %d frame(s)",
+                    project_id,
+                    len(to_detect),
+                )
+                for image_id, _ in to_detect:
+                    counts["failed"] += 1
+                    _mark_failed(image_id, f"inference failed: {exc}")
+                    handled.add(image_id)
+                continue
+
+            if len(results) != len(to_detect):
+                logger.error(
+                    "Project %s: inference returned %d result(s) for %d frame(s)",
+                    project_id,
+                    len(results),
+                    len(to_detect),
+                )
+
+            for (image_id, path), result in zip(to_detect, results):
                 handled.add(image_id)
-                continue
+                if result.synthetic and not synthetic_mode:
+                    synthetic_mode = True
+                    logger.warning(
+                        "Project %s: running in SYNTHETIC mode (%s). Detections are "
+                        "fabricated and must not be used for accuracy evaluation.",
+                        project_id,
+                        result.unavailable_reason,
+                    )
+                if result.error is not None:
+                    logger.error(
+                        "Project %s: inference failed for %s: %s",
+                        project_id,
+                        path.name,
+                        result.error,
+                    )
+                    counts["failed"] += 1
+                    _mark_failed(image_id, f"inference failed: {result.error}")
+                    continue
 
-            stored = _persist_detections(image_id, detections)
-            handled.add(image_id)
-            if stored is None:
+                stored = _persist_detections(image_id, result.detections or [])
+                if stored is None:
+                    counts["failed"] += 1
+                    continue
+                if result.synthetic:
+                    _mark_synthetic(image_id)
+                counts["completed"] += 1
+                counts["defects"] += stored
+
+            # Defensive: a child that returned fewer results than frames must not
+            # leave the missing frames in `processing` forever.
+            for image_id, path in to_detect[len(results) :]:
+                logger.error(
+                    "Project %s: inference returned no result for %s", project_id, path.name
+                )
                 counts["failed"] += 1
-                continue
-            counts["completed"] += 1
-            counts["defects"] += stored
+                _mark_failed(image_id, "inference returned no result for this frame")
+                handled.add(image_id)
 
+        logger.info("Project %s: tilted frames skipped %d", project_id, pitch_skipped)
         logger.info(
             "Project %s: %d frame(s) completed, %d failed, %d defect(s) stored",
             project_id,
@@ -318,24 +431,27 @@ def process_images_task(self, project_id: str) -> dict[str, object]:
             )
 
         # ------------------------------------------------------------ phase 4
-        image_paths = list(downloaded.values())
+        # The 3D reconstruction is not run here: it is queued as its own task once
+        # the analysis is finished, so the two never compete for the worker slot.
         if not needs_3d_model:
             logger.info("Project %s: needs_3d_model is false; skipping photogrammetry", project_id)
-        elif len(image_paths) < settings.NODEODM_MIN_IMAGES:
+        elif not build_model3d:
+            logger.info(
+                "Project %s: retry of failed frames; the 3D model is not rebuilt", project_id
+            )
+        elif len(downloaded) < settings.NODEODM_MIN_IMAGES:
             logger.info(
                 "Project %s: %d image(s) is below the %d-image minimum for "
                 "photogrammetry; skipping the 3D model",
                 project_id,
-                len(image_paths),
+                len(downloaded),
                 settings.NODEODM_MIN_IMAGES,
             )
         elif _stop_requested(parsed_project_id):
-            # Reached between the last frame and the reconstruction: the stop wins,
-            # because the 3D step is the longest part of the run and starting it
-            # only to cancel it a minute later helps nobody.
             logger.info("Project %s: stopped before the 3D step; skipping photogrammetry", project_id)
         else:
-            model_key, _ = _build_model(parsed_project_id, image_paths, workdir)
+            celery_app.send_task(BUILD_MODEL3D_TASK, args=[str(parsed_project_id)])
+            logger.info("Project %s: analysis done; 3D reconstruction queued", project_id)
     finally:
         # Frames and ODM output can be gigabytes; never leave them behind.
         shutil.rmtree(workdir, ignore_errors=True)
@@ -350,299 +466,22 @@ def process_images_task(self, project_id: str) -> dict[str, object]:
     )
 
 
-# --------------------------------------------------- standalone reconstruction
-@celery_app.task(bind=True, name=BUILD_MODEL3D_TASK)
-def build_model3d_task(self, project_id: str) -> dict[str, object]:
-    """Reconstruct a project's 3D model from the frames it already holds.
-
-    The 3D phase of ``process_images_task`` runs at the end of an analysis run,
-    which means it only ever happens for frames that run *claimed*. A project
-    whose reconstruction was interrupted - the worker was restarted, the machine
-    went to sleep, or the first run skipped the step - has all its frames
-    ``completed`` and therefore nothing to claim, so starting processing again
-    returns "nothing to do" before it reaches NodeODM. This task is the way back
-    from that state, and it is what the 3D page's "build the model" action
-    queues.
-
-    Frames are read, never consumed: no status changes, no claim, no transaction
-    held while NodeODM works. The only write is the project's build flag, closed
-    out at the end with either a model or the reason there is none.
-    """
-    logger.info("3D reconstruction requested for project %s", project_id)
-
-    try:
-        parsed_project_id = uuid.UUID(project_id)
-    except ValueError:
-        logger.error("build_model3d_task received a malformed project id: %r", project_id)
-        return {"project_id": project_id, "status": "invalid_project_id"}
-
-    # ---------------------------------------------------------------- phase 1
-    with SessionLocal() as session:
-        project = ProjectRepository(session).get(parsed_project_id)
-        if project is None:
-            logger.error("Project %s no longer exists; nothing to reconstruct", project_id)
-            return {"project_id": project_id, "status": "project_not_found"}
-
-        needs_3d_model = project.needs_3d_model
-        # Detached to plain values before the heavy work, like the analysis task:
-        # the session is closed while the frames are being downloaded.
-        frames = [
-            (image.id, image.s3_path)
-            for image in ImageService(session).stored_frames(parsed_project_id)
-        ]
-
-    if not needs_3d_model:
-        logger.info("Project %s does not request a 3D model; nothing to build", project_id)
-        _finish_model3d(parsed_project_id, error=None)
-        return {"project_id": project_id, "status": "not_requested", "images": 0}
-
-    if len(frames) < settings.NODEODM_MIN_IMAGES:
-        reason = (
-            f"Only {len(frames)} frame(s) are stored, and a reconstruction needs at "
-            f"least {settings.NODEODM_MIN_IMAGES}."
-        )
-        logger.info("Project %s: %s", project_id, reason)
-        _finish_model3d(parsed_project_id, error=reason)
-        return {"project_id": project_id, "status": "too_few_images", "images": len(frames)}
-
-    if not settings.NODEODM_ENABLED:
-        logger.info("NodeODM is disabled (NODEODM_ENABLED=false); not building a model")
-        _finish_model3d(parsed_project_id, error=None)
-        return {"project_id": project_id, "status": "disabled", "images": len(frames)}
-
-    # ---------------------------------------------------------------- phase 2
-    progress = _Model3DProgress(parsed_project_id)
-    model_key: str | None = None
-    build_error: str | None = None
-    stopped = False
-    failed_downloads = 0
-    image_paths: list[Path] = []
-    workdir = Path(tempfile.mkdtemp(prefix=f"facade-3d-{project_id}-"))
-    logger.info(
-        "Project %s: reconstructing from %d stored frame(s) in %s",
-        project_id,
-        len(frames),
-        workdir,
-    )
-    try:
-        for index, (_, s3_path) in enumerate(frames):
-            if index % STOP_CHECK_INTERVAL == 0 and _stop_requested(parsed_project_id):
-                stopped = True
-                break
-            # 1-5%: the frames coming back out of object storage. NodeODM has
-            # nothing to report yet (it has not been handed a single file), so
-            # this stretch of the bar exists only here - and for a few hundred
-            # frames it is minutes of a user staring at the page.
-            progress(1 + int(4 * index / len(frames)))
-            if not s3_path:
-                continue
-            try:
-                image_paths.append(_download(s3_path, workdir))
-            except Exception:  # noqa: BLE001 - one unreadable object must not sink the run
-                logger.exception("Project %s: could not download %s", project_id, s3_path)
-                failed_downloads += 1
-        progress(5)
-
-        # Below the minimum there is nothing to hand to NodeODM: the same check
-        # the API made before queueing this, applied to what actually came back
-        # out of object storage.
-        if not stopped and len(image_paths) >= settings.NODEODM_MIN_IMAGES:
-            model_key, build_error = _build_model(
-                parsed_project_id, image_paths, workdir, progress
-            )
-    finally:
-        shutil.rmtree(workdir, ignore_errors=True)
-
-    if stopped or _stop_requested(parsed_project_id):
-        logger.info("Project %s: the 3D reconstruction was stopped", project_id)
-        _finish_model3d(parsed_project_id, error=None)
-        return {
-            "project_id": project_id,
-            "status": "stopped",
-            "images": len(frames),
-            "model_3d_key": None,
-        }
-
-    error: str | None = None
-    if model_key is None:
-        # Two different failures with two different next steps, so they get two
-        # different messages: frames that could not be *read* are a storage
-        # problem, while frames NodeODM could not *solve* are a dataset problem.
-        if failed_downloads > 0 and len(image_paths) < settings.NODEODM_MIN_IMAGES:
-            error = (
-                "The frames could not be downloaded from storage, so there was nothing "
-                "to reconstruct. Check `docker compose logs worker` and the storage "
-                "service."
-            )
-        elif build_error is not None:
-            # The real reason, as NodeODM or the reconstruction reported it (a
-            # timeout, a refused task, a dataset ODM could not solve).
-            error = f"The 3D reconstruction did not finish: {build_error}"
-        else:
-            error = (
-                "The reconstruction produced no model. Check `docker compose logs "
-                "worker` for the NodeODM stage that failed."
-            )
-        logger.warning(
-            "Project %s: no model was produced (%d frame(s), %d unreadable)",
-            project_id,
-            len(frames),
-            failed_downloads,
-        )
-    _finish_model3d(parsed_project_id, error=error)
-
-    return {
-        "project_id": project_id,
-        "status": "completed" if model_key else "failed",
-        "images": len(frames),
-        "downloaded": len(image_paths),
-        "failed_downloads": failed_downloads,
-        "model_3d_key": model_key,
-    }
-
-
-class _Model3DProgress:
-    """Report a reconstruction's completion to the project row, throttled.
-
-    The worker is the only process that can ask NodeODM how far a run has got,
-    so it writes the percentage onto the project while it works and the 3D page
-    polls it - without that, the page has nothing to show but a spinner, and a
-    reconstruction lasts up to an hour.
-
-    Writes are capped at one per whole percent: NodeODM holds the same value for
-    minutes at a time, and the status callback that feeds this fires every few
-    seconds. A failed write is logged and swallowed - a missing progress line is
-    never worth failing a build that is otherwise doing fine, and the next
-    percent will be along in a moment.
-    """
-
-    def __init__(self, project_id: uuid.UUID) -> None:
-        self._project_id = project_id
-        self._last = -1
-
-    def __call__(self, percent: int) -> None:
-        percent = max(0, min(100, percent))
-        if percent == self._last:
-            return
-        self._last = percent
-        try:
-            with SessionLocal() as session:
-                ProjectService(session).note_model3d_progress(self._project_id, percent)
-        except Exception:  # noqa: BLE001 - reporting must not fail the task
-            logger.exception("Could not record 3D progress for project %s", self._project_id)
-
-
-def _finish_model3d(project_id: uuid.UUID, *, error: str | None) -> None:
-    """Clear the project's in-flight 3D flag. Never raises.
-
-    The flag has to come down whatever happened - a model, a refusal, an
-    exception - otherwise the 3D page keeps reporting a build that is not
-    running and never offers to start another one. A failure to clear it is
-    logged and swallowed for the same reason. The progress percentage is cleared
-    with it: it describes the build the flag was standing for.
-    """
-    try:
-        with SessionLocal() as session:
-            ProjectService(session).finish_model3d(project_id, error=error)
-    except Exception:  # noqa: BLE001 - reporting must not fail the task
-        logger.exception("Could not close out the 3D build state for project %s", project_id)
-
-
-# ------------------------------------------------------------------ 3D model
-def _build_model(
-    project_id: uuid.UUID,
-    image_paths: list[Path],
-    workdir: Path,
-    progress: _Model3DProgress | None = None,
-) -> tuple[str | None, str | None]:
-    """Run photogrammetry and register the mesh. Never raises.
-
-    Returns ``(model_key, error)``: the key when a mesh was stored, otherwise the
-    reason NodeODM gave for not producing one.
-
-    ``should_stop`` is polled by the service while it waits on NodeODM, so a stop
-    pressed during a reconstruction cancels the ODM task instead of holding the
-    worker (and the machine) for the rest of an hour-long run.
-
-    ``progress`` is the build state this call is allowed to write into, taken as
-    an argument rather than constructed here because the caller owns the phases
-    around this one: the analysis pipeline passes nothing, since the model it
-    builds at the end of a run reports through the frames it is processing, not
-    through the 3D page's bar.
-    """
-
-    def on_odm_progress(odm_percent: int) -> None:
-        # ODM's 0-100 squeezed into 6-95: the frames came out of storage before
-        # this (1-5%), and the textured model still has to be fetched from
-        # NodeODM and put into object storage afterwards (95-100%). Passing the
-        # number through unchanged would print 100% minutes before there is
-        # anything to render, which is the one thing a progress bar must not do.
-        if progress is not None:
-            progress(6 + int(89 * odm_percent / 100))
-
-    service = PhotogrammetryService()
-    key = service.reconstruct(
-        project_id,
-        image_paths,
-        workdir,
-        should_stop=lambda: _stop_requested(project_id),
-        on_progress=on_odm_progress,
-    )
-    if key is None:
-        # Where the bar stopped is left alone: the closeout clears the percentage,
-        # and the page shows the worker's reason instead of a stuck bar.
-        logger.warning("Project %s: no 3D model was produced", project_id)
-        return None, service.last_error
-
-    with SessionLocal() as session:
-        Model3DService(session).register(project_id, key)
-    if progress is not None:
-        # 100 means "in storage", which is exactly when this page's next poll
-        # finds a model rather than a percentage.
-        progress(100)
-    logger.info("Project %s: registered 3D model %s", project_id, key)
-    return key, None
-
-
-# ------------------------------------------------------------------- helpers
-def _stop_requested(project_id: uuid.UUID) -> bool:
-    """Has the user asked this project's analysis to stop?
-
-    Read fresh on every check - caching it would defeat the purpose, since the
-    change is made by another process while this one is mid-batch. A single
-    primary-key lookup on a short-lived session, so a stop cannot leave a
-    transaction open behind it either.
-    """
-    with SessionLocal() as session:
-        stopped_at = session.execute(
-            select(Project.processing_stopped_at).where(Project.id == project_id)
-        ).scalar_one_or_none()
-    return stopped_at is not None
-
-
 def _release_claimed(image_ids: Sequence[uuid.UUID]) -> int:
     """Hand frames this run never reached back to the queue. Never raises."""
     if not image_ids:
         return 0
     try:
         with SessionLocal() as session:
-            return ImageService(session).release_claimed(list(image_ids))
+            return _image_service(session).release_claimed(list(image_ids))
     except Exception:  # noqa: BLE001 - a failed release must not hide the stop
         logger.exception("Could not release %d claimed frame(s)", len(image_ids))
         return 0
 
 
-def _download(s3_path: str, workdir: Path) -> Path:
-    """Fetch one frame from object storage.
-
-    Deliberately session-free: this is I/O against S3, and opening a database
-    connection just to reach the storage helper would hold it for the whole
-    transfer.
-    """
-    return get_image_storage().download_to(s3_path, workdir / Path(s3_path).name)
-
-
-def _persist_detections(image_id: uuid.UUID, detections: list[DetectedDefect]) -> int | None:
+def _persist_detections(
+    image_id: uuid.UUID,
+    detections: list[DetectedDefect],
+) -> int | None:
     """Store one frame's detections in its own transaction.
 
     Returns the number of defects written, or ``None`` if persistence failed -
@@ -655,12 +494,63 @@ def _persist_detections(image_id: uuid.UUID, detections: list[DetectedDefect]) -
             logger.warning("Image %s disappeared before its results could be stored", image_id)
             return None
         try:
-            return len(ImageService(session).store_defects(image, detections))
+            return len(_image_service(session).store_defects(image, detections))
         except Exception as exc:  # noqa: BLE001
             logger.exception("Could not store detections for image %s", image_id)
             session.rollback()
             _mark_failed(image_id, f"persistence failed: {exc}")
             return None
+
+
+def _frame_is_readable(path: Path) -> bool:
+    """Can Pillow open this file as an image? Checks the structure, not the pixels.
+
+    The API checks uploads the same way since the upload check was added; this
+    catches frames stored before it, and a file damaged in storage.
+    """
+    from PIL import Image
+
+    try:
+        with Image.open(path) as image:
+            image.verify()
+        return True
+    except Exception:  # noqa: BLE001 - any decoder complaint means "not an image"
+        return False
+
+
+def _record_pitch(image_id: uuid.UUID, pitch: float | None, reason: str | None) -> None:
+    """Store a frame's gimbal pitch and why detection was skipped. Never raises.
+
+    A small write of its own, like `_mark_synthetic`: losing it costs the
+    "skipped by angle" mark, never the frame's processing.
+    """
+    with SessionLocal() as session:
+        image = session.get(InspectionImage, image_id)
+        if image is None:
+            return
+        try:
+            image.camera_pitch_deg = pitch
+            image.detection_skipped_reason = reason
+            session.commit()
+        except Exception:  # noqa: BLE001 - the mark is not worth the frame
+            logger.exception("Could not record the pitch of image %s", image_id)
+
+
+def _mark_synthetic(image_id: uuid.UUID) -> None:
+    """Flag a frame whose defects were fabricated by the fallback. Never raises.
+
+    A separate small write after the detections are stored, so that a failure
+    here costs the warning banner, never the frame's results.
+    """
+    with SessionLocal() as session:
+        image = session.get(InspectionImage, image_id)
+        if image is None:
+            return
+        try:
+            image.is_synthetic = True
+            session.commit()
+        except Exception:  # noqa: BLE001 - the banner is not worth the frame
+            logger.exception("Could not flag image %s as synthetic", image_id)
 
 
 def _mark_completed(image_id: uuid.UUID) -> bool:
@@ -677,7 +567,7 @@ def _mark_completed(image_id: uuid.UUID) -> bool:
             logger.warning("Image %s disappeared before it could be marked analysed", image_id)
             return False
         try:
-            ImageService(session).mark_completed(image)
+            _image_service(session).mark_completed(image)
             return True
         except Exception:  # noqa: BLE001 - one frame must not sink the batch
             logger.exception("Could not mark image %s as analysed", image_id)
@@ -691,12 +581,12 @@ def _mark_failed(image_id: uuid.UUID, reason: str) -> None:
         image = session.get(InspectionImage, image_id)
         if image is None:
             return
-        ImageService(session).mark_failed(image, reason)
+        _image_service(session).mark_failed(image, reason)
 
 
 def _status_breakdown(project_id: uuid.UUID) -> dict[str, int]:
     with SessionLocal() as session:
-        return ImageService(session).status_breakdown(project_id)
+        return _image_service(session).status_breakdown(project_id)
 
 
 def _result(
@@ -721,7 +611,7 @@ def _result(
     """
     parsed_project_id = uuid.UUID(project_id)
     with SessionLocal() as session:
-        images = ImageService(session)
+        images = _image_service(session)
         breakdown = images.status_breakdown(parsed_project_id)
         defect_classes = images.defect_breakdown(parsed_project_id)
 

@@ -17,8 +17,6 @@ export const ROUTE_NAMES = {
   // shared, authenticated
   home: 'home',
   profile: 'profile',
-  profileGeneral: 'profile.general',
-  profileSecurity: 'profile.security',
   // inspector
   dashboard: 'dashboard',
   projectNew: 'projects.new',
@@ -27,6 +25,7 @@ export const ROUTE_NAMES = {
   projectProgress: 'projects.progress',
   projectWorkspace: 'projects.workspace',
   projectModel3d: 'projects.model3d',
+  projectReport: 'projects.report',
   // admin
   admin: 'admin',
   adminInspectors: 'admin.inspectors',

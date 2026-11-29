@@ -33,6 +33,21 @@ numpy>=1.26
 trimesh>=4.4
 Pillow>=10.4
 
+# scipy backs trimesh's sparse vertex/face operations (normals, connected
+# components). Without it trimesh falls back to dense Python loops and prints a
+# traceback for every mesh part it processes - the mesh trimmer hits that on
+# each reconstruction, so the ~35 MB is cheaper than the log noise and the time.
+scipy>=1.11
+
+# --- 3D defect projection ---------------------------------------------
+# ODM exports the mesh with KHR_draco_mesh_compression. trimesh can read the
+# container but cannot decode the attribute buffers without DracoPy, and the
+# decoder is only needed in the worker, where the mapping task runs.
+# rtree backs trimesh's ray-mesh intersector, which projects each mask pixel
+# onto the surface and tests whether a candidate triangle is the visible one.
+DracoPy>=2.2
+rtree>=1.2
+
 # The NodeODM client (pyodm) is part of the base set in requirements.txt, which
 # this file includes: it is tiny, and keeping it there means the photogrammetry
 # module imports cleanly without the computer-vision stack.

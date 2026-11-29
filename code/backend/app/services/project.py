@@ -2,19 +2,34 @@
 
 from __future__ import annotations
 
+import io
 import logging
 import uuid
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.core.exceptions import NotFoundError, PermissionDeniedError, ValidationError
-from app.core.storage import StorageBackend, cover_object_key, get_image_storage
-from app.db.models import ImageStatus, Project, User, UserRole
+from app.core.exceptions import (
+    ConflictError,
+    NotFoundError,
+    PermissionDeniedError,
+    ValidationError,
+)
+from app.core.image_variants import (
+    COVER_MAX_SIDE,
+    display_key,
+    small_variant_key,
+    store_small_variant,
+)
+from app.core.storage import StorageBackend, cover_object_key, preview_object_key
+from app.domain.project_rules import FrameCounts, derive_status_name, require_some_output
+from app.db.models import DefectClass, ImageStatus, Project, User, UserRole
 from app.repositories.defect import DefectRepository
+from app.repositories.defect_mapping import DefectGroup3DRepository
 from app.repositories.image import InspectionImageRepository
+from app.repositories.model3d import Model3DRepository
 from app.repositories.project import ProjectRepository
 from app.schemas.common import PresignedUrlRead
 from app.schemas.project import (
@@ -54,39 +69,26 @@ def derive_project_status(stats: ProjectStats, *, stopped: bool = False) -> Proj
     finish), and reporting ``paused`` for a project that has nothing pending
     would be a badge the user cannot act on.
     """
-    if stats.total_images == 0:
-        return ProjectStatus.DRAFT
-    if stopped and (stats.processing_images > 0 or stats.pending_images > 0):
-        return ProjectStatus.PAUSED
-    if stats.processing_images > 0:
-        return ProjectStatus.PROCESSING
-    if stats.pending_images > 0:
-        return ProjectStatus.UPLOADING
-    if stats.completed_images == 0:
-        return ProjectStatus.FAILED
-    return ProjectStatus.COMPLETED
-
-
-def _require_some_output(detect_defects: bool, needs_3d_model: bool) -> None:
-    """Reject a project configuration that would produce nothing.
-
-    Detection and the reconstruction are the pipeline's two outputs. With both
-    off, a run would download every frame, mark it analysed and throw the result
-    away - the user waits through a whole sortie and gets no artifact at all.
-    Rejected at the edge (create *and* update) rather than silently corrected,
-    because which of the two the user meant cannot be guessed.
-    """
-    if not detect_defects and not needs_3d_model:
-        raise ValidationError(
-            "Enable defect detection, the 3D model, or both - with neither, "
-            "processing this project would produce no result."
-        )
+    name = derive_status_name(
+        FrameCounts(
+            total=stats.total_images,
+            pending=stats.pending_images,
+            processing=stats.processing_images,
+            completed=stats.completed_images,
+        ),
+        stopped=stopped,
+    )
+    return ProjectStatus(name)
 
 
 def _stats_from_counts(
     status_counts: dict[str, int],
     object_count: int,
     verified_count: int,
+    class_counts: dict[str, int],
+    group_counts: dict[str, int],
+    has_model3d: bool = False,
+    synthetic_images: int = 0,
 ) -> ProjectStats:
     """Shape one project's grouped counts into the response model.
 
@@ -94,8 +96,12 @@ def _stats_from_counts(
     counters rather than inferring missing keys. ``object_count`` and
     ``verified_count`` are counts of objects - one crack, however many fragments
     the model reported it as - not counts of detection rows; see
-    ``ProjectService.stats_for``.
+    ``ProjectService.stats_for``. ``group_counts`` is the 3D answer: the same
+    damage grouped across frames, present only once the project has a model
+    with patches, and left null otherwise so the cards keep the frame-level
+    number a project without a reconstruction has.
     """
+    physical = sum(group_counts.values())
     return ProjectStats(
         total_images=sum(status_counts.values()),
         pending_images=status_counts.get(ImageStatus.PENDING.value, 0),
@@ -104,24 +110,34 @@ def _stats_from_counts(
         failed_images=status_counts.get(ImageStatus.FAILED.value, 0),
         total_defects=object_count,
         verified_defects=verified_count,
+        crack_defects=class_counts.get(DefectClass.CRACK.value, 0),
+        spalling_defects=class_counts.get(DefectClass.SPALLING.value, 0),
+        model3d_defects=physical or None,
+        has_model3d=has_model3d,
+        synthetic_images=synthetic_images,
     )
 
 
 class ProjectService:
     """Inspection-campaign operations, always scoped to a principal."""
 
-    def __init__(self, session: Session, storage: StorageBackend | None = None) -> None:
+    def __init__(self, session: Session, storage: StorageBackend) -> None:
         self.session = session
         self.projects = ProjectRepository(session)
         # The dashboard rollup reads both tables; sharing the request's session
         # keeps the two grouped queries in the same unit of work as the listing.
         self.images = InspectionImageRepository(session)
         self.defects = DefectRepository(session)
+        # The 3D grouping reuses this session, so a project's card and its
+        # physical defect count come from one consistent read.
+        self.defect_groups = DefectGroup3DRepository(session)
+        # Only for the "has a mesh" flag of the rollup - one grouped query.
+        self.models_3d = Model3DRepository(session)
         # Injectable so tests can substitute a fake and never touch S3, matching
         # ImageService. Cover photos share the images bucket: they are a handful
         # of objects per project, and a bucket of their own would only add a
         # second set of credentials to configure.
-        self.storage = storage if storage is not None else get_image_storage()
+        self.storage = storage
 
     # ----------------------------------------------------------------- write
     def create(self, payload: ProjectCreate, *, current_user: User) -> Project:
@@ -136,11 +152,15 @@ class ProjectService:
                 "Only users with the 'inspector' role can create projects."
             )
 
-        _require_some_output(payload.detect_defects, payload.needs_3d_model)
+        require_some_output(payload.detect_defects, payload.needs_3d_model)
+
+        name = payload.name.strip()
+        if self.projects.name_taken(current_user.id, name):
+            raise ConflictError(f"A project named '{name}' already exists.")
 
         project = self.projects.create(
             {
-                "name": payload.name.strip(),
+                "name": name,
                 "location": payload.location,
                 "description": payload.description,
                 "needs_3d_model": payload.needs_3d_model,
@@ -166,13 +186,15 @@ class ProjectService:
 
         # Checked against the *merged* values, so a one-field update is judged by
         # the configuration it leaves behind rather than by what it carried.
-        _require_some_output(
+        require_some_output(
             data.get("detect_defects", project.detect_defects),
             data.get("needs_3d_model", project.needs_3d_model),
         )
 
         if "name" in data and data["name"] is not None:
             data["name"] = data["name"].strip()
+            if self.projects.name_taken(project.user_id, data["name"], exclude_id=project.id):
+                raise ConflictError(f"A project named '{data['name']}' already exists.")
 
         if data.get("main_photo_s3_path"):
             # The key is later turned into a presigned URL, so an unchecked
@@ -208,12 +230,21 @@ class ProjectService:
         Deletion is best-effort: the row already points at the new object by
         then, and failing the request would only make a successful upload look
         like a failure.
+
+        A downscaled copy (``cover.small.jpg``, see
+        :mod:`app.core.image_variants`) is written next to the original; that
+        is what the browser is served. Its key does not depend on the
+        extension, so a re-upload overwrites it rather than leaving the old one.
         """
         project = self.get(project_id, current_user=current_user)
         key = cover_object_key(project.id, upload.suffix)
 
+        # Read once: the original's upload closes the stream it is given, so
+        # the small copy is made from the same bytes (see store_small_variant).
         upload.fileobj.seek(0)
-        self.storage.upload_stream(upload.fileobj, key, upload.content_type)
+        data = upload.fileobj.read()
+        self.storage.upload_stream(io.BytesIO(data), key, upload.content_type)
+        store_small_variant(self.storage, data, key, COVER_MAX_SIDE)
 
         previous_key = project.main_photo_s3_path
         try:
@@ -221,13 +252,38 @@ class ProjectService:
             self.session.commit()
         except Exception:
             # The row still points at the old cover (or nothing): drop the new
-            # object rather than leaving it behind unreferenced.
+            # object rather than leaving it behind unreferenced. The small copy
+            # is left alone - it may now describe the new photo while the row
+            # still names the old one, which is a stale thumbnail at worst.
             self._delete_object(key)
             raise
         self.session.refresh(project)
 
         if previous_key and previous_key != key:
+            # Only the old original: its small copy shares the new one's key
+            # and has just been overwritten.
             self._delete_object(previous_key)
+        return project
+
+    def delete_main_photo(self, project_id: uuid.UUID, *, current_user: User) -> Project:
+        """Remove a project's cover photo and clear the row reference.
+
+        Owner-scoped like every write path. The row is cleared first, then the
+        object is removed best-effort, so a storage failure cannot leave the
+        project pointing at a key that no longer exists.
+        """
+        project = self.get(project_id, current_user=current_user)
+        key = project.main_photo_s3_path
+        if not key:
+            # Idempotent: the edit dialog only offers Delete when a cover is
+            # referenced, but a stale tab may still send this request.
+            return project
+
+        project = self.projects.update(project, {"main_photo_s3_path": None})
+        self.session.commit()
+        self.session.refresh(project)
+        self._delete_object(key)
+        self._delete_object(small_variant_key(key))
         return project
 
     def delete(self, project_id: uuid.UUID, *, current_user: User) -> None:
@@ -308,10 +364,22 @@ class ProjectService:
                 f"frames; this project has {frames}."
             )
 
+        # A build whose worker died is not "in flight": expire it first, so the
+        # request below starts a fresh one instead of being swallowed.
+        self._expire_stale_model3d(project)
         if project.model3d_requested_at is not None:
             return project, False
 
+        # Asking for a model is also asking for the pipeline to run again: the
+        # build task obeys the same stop flag as the analysis, and a project the
+        # user had stopped used to make it exit at once, silently, with no model
+        # and no message. Cleared exactly as ``resume_processing`` does.
+        if project.processing_stopped_at is not None:
+            project.processing_stopped_at = None
+            logger.info("Project %s: stop flag cleared by a 3D build request", project_id)
+
         project.model3d_requested_at = datetime.now(UTC)
+        project.model3d_heartbeat_at = project.model3d_requested_at
         # A fresh attempt clears the verdict of the previous one: the error is
         # about *that* run, and the page would otherwise show a failure next to a
         # build that is running. The progress goes with it, and back to NULL
@@ -325,6 +393,22 @@ class ProjectService:
             "Project %s: 3D reconstruction requested by %s", project_id, current_user.email
         )
         return project, True
+
+    def begin_model3d(self, project_id: uuid.UUID) -> None:
+        """Flag a reconstruction the worker started itself, at the end of a run.
+
+        The worker's counterpart to ``request_model3d``: there is no user to check
+        here, and the pipeline's own build is what the page should show as in
+        flight. Clears the previous verdict and percentage, as a fresh build does.
+        """
+        project = self.projects.get(project_id)
+        if project is None:
+            return
+        project.model3d_requested_at = datetime.now(UTC)
+        project.model3d_heartbeat_at = project.model3d_requested_at
+        project.model3d_error = None
+        project.model3d_progress = None
+        self.session.commit()
 
     def finish_model3d(self, project_id: uuid.UUID, *, error: str | None) -> Project | None:
         """Close out a reconstruction, successfully or not.
@@ -372,10 +456,39 @@ class ProjectService:
         # Clamped rather than trusted: the column is rendered as a bar, and a value
         # outside 0-100 would be a rendering bug manufactured in the database.
         percent = max(0, min(100, percent))
-        if project.model3d_progress == percent:
-            return
+        # Written even when the percentage is unchanged: the worker calls this
+        # at least once a minute as a heartbeat, which is what tells a slow
+        # build from a dead one (see `_expire_stale_model3d`).
         project.model3d_progress = percent
+        project.model3d_heartbeat_at = datetime.now(UTC)
         self.session.commit()
+
+    def _expire_stale_model3d(self, project: Project) -> bool:
+        """Close out a build that stopped showing signs of life. Returns True if it did.
+
+        ``model3d_requested_at`` is cleared only by the task that owns the build.
+        If that task is lost - the worker container restarted, the broker lost
+        its queue - nothing ever clears it, and the project would report
+        "building" forever while refusing a new build. A build silent for
+        ``MODEL3D_STALE_AFTER_SECONDS`` is therefore treated as failed, with a
+        message that says what to do. Should the old task turn up after all, its
+        own close-out simply overwrites this verdict.
+        """
+        if project.model3d_requested_at is None:
+            return False
+        last_sign = project.model3d_heartbeat_at or project.model3d_requested_at
+        if datetime.now(UTC) - last_sign < timedelta(seconds=settings.MODEL3D_STALE_AFTER_SECONDS):
+            return False
+        project.model3d_requested_at = None
+        project.model3d_progress = None
+        project.model3d_error = (
+            "The 3D reconstruction stopped reporting progress (the worker may have "
+            "been restarted), so it was marked as failed. Start it again."
+        )
+        self.session.commit()
+        self.session.refresh(project)
+        logger.warning("Project %s: stale 3D build expired", project.id)
+        return True
 
     def _delete_object(self, key: str) -> None:
         """Best-effort object cleanup, logged instead of raised."""
@@ -391,16 +504,20 @@ class ProjectService:
         current_user: User,
         offset: int,
         limit: int,
+        owner_id: uuid.UUID | None = None,
     ) -> tuple[Sequence[Project], int]:
         """List the projects the caller may see.
 
         An Inspector sees only their own; an Admin sees every campaign on the
-        installation - that is the Admin overview screen. This is a **read**
-        widening only: ``create``/``update``/``delete`` keep their
-        Inspector-only rules below, so a fuller listing cannot be mistaken for
-        write access.
+        installation - that is the Admin overview screen - or, with ``owner_id``,
+        one account's campaigns. This is a **read** widening only:
+        ``create``/``update``/``delete`` keep their Inspector-only rules below, so
+        a fuller listing cannot be mistaken for write access.
         """
         if current_user.role == UserRole.ADMIN:
+            if owner_id is not None:
+                projects = self.projects.get_many_by_owner(owner_id, offset=offset, limit=limit)
+                return projects, self.projects.count_by_owner(owner_id)
             projects = self.projects.get_many_any_owner(offset=offset, limit=limit)
             return projects, self.projects.count()
 
@@ -416,11 +533,11 @@ class ProjectService:
         self,
         project_ids: Sequence[uuid.UUID],
     ) -> dict[uuid.UUID, ProjectStats]:
-        """Frame and defect counters for several projects, in three queries.
+        """Frame and defect counters for several projects, in seven grouped queries.
 
         Batched on purpose: the dashboard asks for a whole page of projects at
-        once, and per-project counting would make one screen cost 1 + 3N round
-        trips. Every aggregate is indexed on ``project_id``, so this stays cheap
+        once, and per-project counting would make one screen cost one query per
+        card. Every aggregate is indexed on ``project_id``, so this stays cheap
         as the frame count grows.
 
         ``total_defects`` and ``verified_defects`` count *objects*, not detection
@@ -439,11 +556,19 @@ class ProjectService:
         status_counts = self.images.status_counts_for_projects(project_ids)
         object_counts = self.defects.count_objects_by_project(project_ids)
         verified_counts = self.defects.count_verified_objects_by_project(project_ids)
+        class_counts = self.defects.class_object_counts_by_project(project_ids)
+        group_counts = self.defect_groups.count_by_project(project_ids)
+        with_model = self.models_3d.project_ids_with_model(project_ids)
+        synthetic = self.images.synthetic_counts_for_projects(project_ids)
         return {
             project_id: _stats_from_counts(
                 status_counts.get(project_id, {}),
                 object_counts.get(project_id, 0),
                 verified_counts.get(project_id, 0),
+                class_counts.get(project_id, {}),
+                group_counts.get(project_id, {}),
+                has_model3d=project_id in with_model,
+                synthetic_images=synthetic.get(project_id, 0),
             )
             for project_id in project_ids
         }
@@ -463,6 +588,11 @@ class ProjectService:
         """
         if not projects:
             return []
+
+        # Cheap when nothing is stale (a timestamp comparison per row); a write
+        # only for a build that died, so every screen stops showing it as running.
+        for project in projects:
+            self._expire_stale_model3d(project)
 
         stats_by_id = self.stats_for([project.id for project in projects])
         readings: list[ProjectRead] = []
@@ -485,6 +615,7 @@ class ProjectService:
         project_id: uuid.UUID,
         *,
         current_user: User,
+        fallback_to_frame: bool = False,
     ) -> PresignedUrlRead:
         """Sign a project's cover photo so the browser can fetch it directly.
 
@@ -492,18 +623,51 @@ class ProjectService:
         short-lived URL and the S3 endpoint serves the object. Visibility is the
         same as the read path (``get_visible``), so an Admin may preview any
         project's cover while an Inspector sees only their own.
+
+        ``fallback_to_frame`` is for the dashboard card: a project nobody gave a
+        cover to is shown by its first frame rather than a generated picture,
+        since a real photo of the building is what a reviewer recognises it by.
+        It is opt-in because the edit dialog asks the same question meaning
+        "is there an uploaded cover?", and a frame must not pass for one there.
         """
         project = self.get_visible(project_id, current_user=current_user)
-        if not project.main_photo_s3_path:
+        key = project.main_photo_s3_path and display_key(self.storage, project.main_photo_s3_path)
+        if not key and fallback_to_frame:
+            key = self._first_frame_cover_key(project_id)
+        if not key:
             # 404 rather than a null URL: "this project has no cover yet" is the
             # same class of answer as "this project does not exist", and the
             # client falls back to its placeholder for both.
             raise NotFoundError(f"Project {project_id} has no cover photo.")
 
         return PresignedUrlRead(
-            url=self.storage.presigned_url(project.main_photo_s3_path),
+            url=self.storage.presigned_url(key),
             expires_in=settings.S3_PRESIGNED_URL_TTL_SECONDS,
         )
+
+    def _first_frame_cover_key(self, project_id: uuid.UUID) -> str | None:
+        """Object key of the stand-in cover: the first frame's preview.
+
+        The 1920 px review preview rather than the original - a UAV original is
+        around 10 MB, far too heavy for a card - and rather than the 320 px
+        carousel thumbnail, which turns soft at card width on a high-density
+        screen. (A separate 1280 px "card" derivative per frame would save a
+        little more, but it would be a third copy of every frame for the one
+        frame per project the dashboard shows.) Frames uploaded before previews existed may lack one (until
+        ``app.cli generate-previews`` is run), so its presence is checked with
+        one HEAD request and the original is the last resort.
+        """
+        frame = self.images.first_stored_for_project(project_id)
+        if frame is None or not frame.s3_path:
+            return None
+        preview_key = preview_object_key(project_id, frame.id)
+        exists = getattr(self.storage, "object_exists", None)
+        try:
+            if exists is not None and exists(preview_key):
+                return preview_key
+        except Exception:  # noqa: BLE001 - a failed HEAD just means "use the original"
+            logger.warning("Could not check preview %s", preview_key, exc_info=True)
+        return frame.s3_path
 
     def get(self, project_id: uuid.UUID, *, current_user: User) -> Project:
         """Owner-scoped fetch, used by the write paths.

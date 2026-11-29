@@ -5,9 +5,12 @@
  * A real sortie is hundreds of frames and several gigabytes, so this screen does
  * three things the single-request version could not:
  *
- * 1. **Folders.** A DJI card is a folder, and pairing the photos with their
- *    sidecars (`.SRT`, `.LRF`) means dragging the folder is the natural gesture.
- *    Both a folder picker and a recursive folder drop are supported.
+ * 1. **Folders.** A DJI card is a folder, so dragging the folder is the natural
+ *    gesture; both a folder picker and a recursive folder drop are supported.
+ *    Only the photos are uploaded. The card's sidecars (`.SRT` flight logs,
+ *    `.LRF` low-res videos) are skipped quietly: everything the pipeline needs
+ *    per frame - GPS, gimbal angles, focal length - is already in the JPEG's
+ *    own XMP/EXIF metadata, and the API accepts images only.
  * 2. **Chunks.** The selection is split by `planUploadChunks` (bounded by files
  *    *and* bytes) and sent a few at a time by `uploadInChunks`, which is what
  *    keeps a 4 GB selection from becoming one impossible request.
@@ -36,9 +39,9 @@ import { formatBytes, isAcceptedImage } from '@/utils/files'
 import {
   ACCEPTED_TYPES,
   MAX_BYTES_PER_FILE,
-  UPLOAD_CHUNK_MAX_FILES,
   UPLOAD_CONCURRENCY,
   filesFromDataTransfer,
+  isDjiSidecar,
   isSystemNoise,
   pickDirectory,
   planUploadChunks,
@@ -76,6 +79,8 @@ const { t } = useI18n()
 const selected = ref<File[]>([])
 const rejections = ref<Rejection[]>([])
 const ignoredNoise = ref(0)
+/** DJI sidecars (.SRT, .LRF) skipped from a folder - expected, so not a warning. */
+const ignoredSidecars = ref(0)
 const dragging = ref(false)
 const uploading = ref(false)
 const starting = ref(false)
@@ -191,11 +196,19 @@ function addFiles(incoming: readonly File[]): void {
   const additions: File[] = []
   const problems: Rejection[] = []
   let noise = 0
+  let sidecars = 0
 
   for (const file of incoming) {
     if (isSystemNoise(file)) {
       // `._DJI_0001.JPG` twins and `.DS_Store`: expected in a folder, never a frame.
       noise += 1
+      continue
+    }
+    if (isDjiSidecar(file)) {
+      // A DJI card has one per photo or video. Not needed (see the module
+      // docstring) and not a mistake, so counted quietly instead of being
+      // listed in the amber "skipped" box next to files that need attention.
+      sidecars += 1
       continue
     }
     if (file.size === 0) {
@@ -240,6 +253,7 @@ function addFiles(incoming: readonly File[]): void {
   // user may still be looking at, and silently replacing it hides them.
   rejections.value = [...rejections.value, ...problems]
   ignoredNoise.value += noise
+  ignoredSidecars.value += sidecars
   if (noise > 0 && problems.length === 0) {
     toast.info(
       t('inspector.wizard.step2.toast.noise', noise),
@@ -323,6 +337,7 @@ function clearSelection(): void {
   selected.value = []
   rejections.value = []
   ignoredNoise.value = 0
+  ignoredSidecars.value = 0
   chunkFailure.value = null
 }
 
@@ -350,12 +365,18 @@ async function upload(): Promise<void> {
     inFlight: 0,
   }
   controller = new AbortController()
+  // What the server actually stored and what it skipped as already present
+  // (a retried chunk), summed over the chunks that answered.
+  let storedByServer = 0
+  let skippedDuplicates = 0
 
   try {
     const result = await uploadInChunks(
       chunks,
       async (chunk, signal) => {
         const response = await uploadProjectImages(id, chunk.files, signal)
+        storedByServer += response.uploaded
+        skippedDuplicates += response.skipped_duplicates
         return response.uploaded
       },
       {
@@ -371,7 +392,12 @@ async function upload(): Promise<void> {
     // retry continues the sortie rather than duplicating frames.
     const stored = new Set(result.storedFiles)
     selected.value = selected.value.filter((file) => !stored.has(file))
-    wizard.addStored(result.storedFiles.length)
+    // The server's count, not the number of files sent: duplicates it skipped
+    // are not new frames.
+    wizard.addStored(storedByServer)
+    if (skippedDuplicates > 0) {
+      toast.info(t('inspector.wizard.step2.toast.duplicates', skippedDuplicates))
+    }
 
     if (result.aborted) {
       toast.info(
@@ -429,7 +455,7 @@ async function triggerProcessing(id: string): Promise<void> {
     queueFailure.value = null
     toast.success(
       t('inspector.wizard.step2.toast.queued', response.pending_images),
-      t('inspector.wizard.step2.toast.queuedBody', { task: response.task_id.slice(0, 8) }),
+      t('inspector.wizard.step2.toast.queuedBody'),
     )
     await goToProgress(id)
   } catch (cause) {
@@ -529,13 +555,7 @@ async function goToProgress(id: string | null): Promise<void> {
               {{ t('inspector.wizard.step2.title') }}
             </h2>
             <p class="mt-1 text-sm text-slate-500">
-              {{
-                t('inspector.wizard.step2.help', {
-                  size: formatBytes(MAX_BYTES_PER_FILE),
-                  files: UPLOAD_CHUNK_MAX_FILES,
-                  concurrency: UPLOAD_CONCURRENCY,
-                })
-              }}
+              {{ t('inspector.wizard.step2.help', { size: formatBytes(MAX_BYTES_PER_FILE) }) }}
             </p>
           </div>
           <span
@@ -670,6 +690,12 @@ async function goToProgress(id: string | null): Promise<void> {
             </button>
           </div>
         </div>
+
+        <!-- DJI sidecars: expected in a card folder, so a quiet note, not a warning. -->
+        <p v-if="ignoredSidecars > 0" class="mt-3 flex items-center gap-2 text-sm text-slate-500">
+          <AppIcon name="info" class="h-4 w-4 shrink-0 text-slate-400" />
+          {{ t('inspector.wizard.step2.rejected.sidecars', ignoredSidecars) }}
+        </p>
 
         <!-- Selection -->
         <div v-if="selected.length > 0" class="mt-5">

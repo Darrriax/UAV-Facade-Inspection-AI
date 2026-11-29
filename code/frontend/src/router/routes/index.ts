@@ -38,7 +38,7 @@ const homeRoute: RouteRecordRaw = {
    * the app, and a redirect callback only runs during a navigation.
    */
   redirect: () => landingRouteFor(useAuthStore().role),
-  meta: { requiresAuth: true, title: 'Home' },
+  meta: { requiresAuth: true, titleKey: 'pageTitles.home' },
 }
 
 export const routes: RouteRecordRaw[] = [

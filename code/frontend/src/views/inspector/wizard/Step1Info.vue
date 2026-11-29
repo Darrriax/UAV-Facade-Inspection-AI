@@ -17,13 +17,19 @@
  * reads, so the two forms cannot drift apart in wording.
  */
 
-import { computed, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { RouterLink, useRouter } from 'vue-router'
 
 import AppIcon from '@/components/AppIcon.vue'
 import { ApiError, describeApiError } from '@/api/client'
-import { MAX_FILE_BYTES, createProject, uploadProjectMainPhoto } from '@/api/projects'
+import {
+  MAX_FILE_BYTES,
+  createProject,
+  listAllProjects,
+  updateProject,
+  uploadProjectMainPhoto,
+} from '@/api/projects'
 import { ROUTE_NAMES } from '@/router/routes/names'
 import { useToasts } from '@/composables/useToasts'
 import { useWizardStore, type ProjectDraft } from '@/stores/wizard'
@@ -40,6 +46,8 @@ const form = reactive<ProjectDraft>({
   description: '',
   /** 2D-only by default: 3D reconstruction adds a photogrammetry pass. */
   needs3dModel: false,
+  /** On by default: finding defects is what the system is for. */
+  detectDefects: true,
 })
 
 /**
@@ -56,6 +64,7 @@ function seedForm(): void {
   form.location = draft?.location ?? project?.location ?? ''
   form.description = draft?.description ?? project?.description ?? ''
   form.needs3dModel = draft?.needs3dModel ?? project?.needs_3d_model ?? false
+  form.detectDefects = draft?.detectDefects ?? project?.detect_defects ?? true
 }
 seedForm()
 
@@ -67,11 +76,46 @@ const coverFile = ref<File | null>(null)
 const coverPreview = ref<string | null>(null)
 const fieldErrors = ref<Record<string, string>>({})
 const submitting = ref(false)
+
+/** The owner's existing project names, used to flag a duplicate while typing. */
+const ownNames = ref<string[] | null>(null)
+
+const duplicateNameMessage = computed(() => {
+  const name = form.name.trim()
+  if (name.length === 0 || ownNames.value === null) return ''
+  // The flow's own project may keep its name: it is being edited, not duplicated.
+  return ownNames.value.includes(name) ? t('inspector.projectForm.nameTaken') : ''
+})
+
+const nameError = computed(() => fieldErrors.value.name || duplicateNameMessage.value)
+
+/**
+ * Both outputs off would leave processing nothing to do. The API refuses it
+ * (`require_some_output`); saying so here, next to the two switches, is what
+ * keeps the user from finding out only after pressing Continue.
+ */
+const noOutput = computed(() => !form.detectDefects && !form.needs3dModel)
+
+onMounted(async () => {
+  try {
+    const currentId = wizard.projectId
+    ownNames.value = (await listAllProjects())
+      .filter((project) => project.id !== currentId)
+      .map((project) => project.name)
+  } catch {
+    // Without the list the server check on submit still applies.
+    ownNames.value = null
+  }
+})
 /** Set when the project exists but its cover photo does not. */
 const coverFailure = ref<string | null>(null)
 
 /** A flow started earlier (this session) that can be resumed instead of restarted. */
-const resumable = computed(() => wizard.resumableProject)
+// The project this flow is already working on is never offered as a "resume" choice.
+const resumable = computed(() => {
+  const project = wizard.resumableProject
+  return project !== null && project.id !== wizard.projectId ? project : null
+})
 
 // ------------------------------------------------------------------ cover photo
 function releasePreview(): void {
@@ -124,21 +168,32 @@ async function submit(): Promise<void> {
     fieldErrors.value = { ...fieldErrors.value, name: t('inspector.projectForm.nameRequired') }
     return
   }
+  if (duplicateNameMessage.value !== '') {
+    fieldErrors.value = { ...fieldErrors.value, name: duplicateNameMessage.value }
+    return
+  }
+  if (noOutput.value) return
 
   submitting.value = true
   fieldErrors.value = {}
   coverFailure.value = null
 
   try {
-    // `detect_defects` is deliberately not sent: detection is part of every run,
-    // so the API's own default (on) is the only value there is.
-    const project = await createProject({
+    const fields = {
       name,
       location: form.location.trim() || null,
       description: form.description.trim() || null,
       needs_3d_model: form.needs3dModel,
-    })
+      detect_defects: form.detectDefects,
+    }
+    // A project this flow already created is updated, not duplicated.
+    const existingId = wizard.projectId
+    const project =
+      existingId === null
+        ? await createProject(fields)
+        : await updateProject(existingId, fields)
     wizard.remember(project)
+    if (existingId === null) wizard.markCreated()
 
     if (coverFile.value !== null) {
       const uploaded = await uploadCover(project.id)
@@ -154,6 +209,10 @@ async function submit(): Promise<void> {
     // A 422 names the offending field; bind it instead of only showing a banner.
     if (cause instanceof ApiError && cause.isValidationError) {
       fieldErrors.value = { ...fieldErrors.value, ...cause.fieldErrors }
+    }
+    if (cause instanceof ApiError && cause.isConflict) {
+      fieldErrors.value = { ...fieldErrors.value, name: t('inspector.projectForm.nameTaken') }
+      return
     }
     toast.error(t('inspector.wizard.toast.createFailed'), describeApiError(cause))
   } finally {
@@ -292,6 +351,8 @@ function startOver(): void {
       @submit.prevent="submit"
     >
       <div class="grid gap-6">
+        <div class="grid gap-6 lg:grid-cols-2">
+        <div class="grid gap-6">
         <div>
           <label for="project-name" class="block text-sm font-medium text-slate-700">
             {{ t('inspector.projectForm.name') }} <span class="text-red-600">*</span>
@@ -306,9 +367,9 @@ function startOver(): void {
             :disabled="submitting"
             :placeholder="t('inspector.projectForm.namePlaceholder')"
             class="mt-1.5 block w-full rounded-lg border bg-white px-3 py-2 text-sm text-slate-900 shadow-xs transition placeholder:text-slate-400 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/30 focus:outline-none disabled:bg-slate-50 disabled:text-slate-400"
-            :class="fieldErrors.name ? 'border-red-400' : 'border-slate-300'"
+            :class="nameError ? 'border-red-400' : 'border-slate-300'"
           />
-          <p v-if="fieldErrors.name" class="mt-1.5 text-sm text-red-600">{{ fieldErrors.name }}</p>
+          <p v-if="nameError" class="mt-1.5 text-sm text-red-600">{{ nameError }}</p>
           <p v-else class="mt-1.5 text-sm text-slate-500">
             {{ t('inspector.wizard.step1.nameHint') }}
           </p>
@@ -345,9 +406,10 @@ function startOver(): void {
             class="mt-1.5 block w-full resize-y rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 shadow-xs transition placeholder:text-slate-400 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/30 focus:outline-none disabled:bg-slate-50 disabled:text-slate-400"
           />
         </div>
+        </div>
 
         <!-- Cover photo -->
-        <div>
+        <div class="flex flex-col">
           <span class="block text-sm font-medium text-slate-700">
             {{ t('inspector.projectForm.photo') }}
           </span>
@@ -355,47 +417,52 @@ function startOver(): void {
             {{ t('inspector.wizard.step1.photoHelp') }}
           </p>
 
-          <div v-if="coverPreview" class="mt-3 flex flex-wrap items-center gap-4">
+          <div
+            v-if="coverPreview"
+            class="relative mt-3 min-h-48 flex-1 overflow-hidden rounded-xl border border-slate-200 bg-slate-100"
+          >
             <img
               :src="coverPreview"
               :alt="t('inspector.wizard.step1.coverAlt')"
-              class="h-24 w-40 rounded-lg border border-slate-200 object-cover"
+              class="absolute inset-0 h-full w-full object-cover"
             />
-            <div class="min-w-0">
-              <p class="truncate text-sm font-medium text-slate-900">{{ coverFile?.name }}</p>
-              <p class="text-xs text-slate-500">
-                {{ coverFile ? formatBytes(coverFile.size) : '' }} ·
-                {{ coverFile ? (coverFile.type || t('inspector.projectForm.typeFallback')) : '' }}
-              </p>
-              <div class="mt-2 flex items-center gap-2">
-                <label
-                  class="cursor-pointer rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-100 focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-blue-600"
-                >
-                  {{ t('inspector.projectForm.replace') }}
-                  <input
-                    type="file"
-                    class="sr-only"
-                    accept="image/jpeg,image/png,image/tiff,image/webp"
-                    :disabled="submitting"
-                    @change="onCoverChange"
-                  />
-                </label>
-                <button
-                  type="button"
-                  class="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-600 transition hover:bg-slate-100 hover:text-red-700"
-                  :disabled="submitting"
-                  @click="removeCover"
-                >
-                  <AppIcon name="trash" class="h-3.5 w-3.5" />
-                  {{ t('inspector.projectForm.remove') }}
-                </button>
+            <div
+              class="absolute inset-x-0 bottom-0 flex flex-wrap items-center gap-3 bg-gradient-to-t from-slate-950/85 via-slate-950/50 to-transparent px-4 pt-12 pb-3"
+            >
+              <div class="min-w-0 flex-1">
+                <p class="truncate text-sm font-medium text-white">{{ coverFile?.name }}</p>
+                <p class="text-xs text-white/80">
+                  {{ coverFile ? formatBytes(coverFile.size) : '' }} ·
+                  {{ coverFile ? (coverFile.type || t('inspector.projectForm.typeFallback')) : '' }}
+                </p>
               </div>
+              <label
+                class="shrink-0 cursor-pointer rounded-lg border border-white/50 bg-white/90 px-2.5 py-1.5 text-xs font-medium text-slate-800 transition hover:bg-white focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-blue-600"
+              >
+                {{ t('inspector.projectForm.replace') }}
+                <input
+                  type="file"
+                  class="sr-only"
+                  accept="image/jpeg,image/png,image/tiff,image/webp"
+                  :disabled="submitting"
+                  @change="onCoverChange"
+                />
+              </label>
+              <button
+                type="button"
+                class="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-white/90 transition hover:bg-white/10 hover:text-white"
+                :disabled="submitting"
+                @click="removeCover"
+              >
+                <AppIcon name="trash" class="h-3.5 w-3.5" />
+                {{ t('inspector.projectForm.remove') }}
+              </button>
             </div>
           </div>
 
           <label
             v-else
-            class="mt-3 flex cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-slate-300 bg-slate-50 px-6 py-8 text-center transition hover:border-blue-400 hover:bg-blue-50/40 focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-blue-600"
+            class="mt-3 flex min-h-48 flex-1 cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-slate-300 bg-slate-50 px-6 py-8 text-center transition hover:border-blue-400 hover:bg-blue-50/40 focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-blue-600"
           >
             <AppIcon name="image" class="h-6 w-6 text-slate-400" />
             <span class="text-sm font-medium text-slate-700">
@@ -417,56 +484,56 @@ function startOver(): void {
             {{ fieldErrors.main_photo }}
           </p>
         </div>
+        </div>
 
         <!--
-          What processing produces. Detection is part of every run and is not a
-          choice here, so the only switch left is the reconstruction: the run is
-          always 2D, and 3D adds a photogrammetry pass on top of it.
+          What processing produces: two independent switches, defect detection
+          (on by default) and the 3D reconstruction. "3D only" is a real mode -
+          the worker then marks frames analysed without loading the detector -
+          and both off is refused, here and by the API.
         -->
-        <div class="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-200 p-4">
-          <div class="min-w-0">
-            <p class="text-sm font-medium text-slate-900">
-              {{ t('inspector.wizard.step1.modelOutput') }}
-            </p>
-            <p class="mt-0.5 text-sm text-slate-500">
-              {{ t('inspector.wizard.step1.modelOutputHelp') }}
-            </p>
-          </div>
-          <div class="flex shrink-0 items-center gap-3">
-            <span
-              class="text-sm transition"
-              :class="form.needs3dModel ? 'text-slate-400' : 'font-semibold text-slate-900'"
-            >
-              2D
-            </span>
+        <fieldset class="rounded-xl border border-slate-200">
+          <legend class="sr-only">{{ t('inspector.wizard.step1.modelOutput') }}</legend>
+          <p class="px-4 pt-4 text-sm font-medium text-slate-900">
+            {{ t('inspector.wizard.step1.modelOutput') }}
+          </p>
+          <div
+            v-for="option in [
+              { key: 'detectDefects', label: t('inspector.wizard.step1.detectDefects'), help: t('inspector.wizard.step1.detectDefectsHelp') },
+              { key: 'needs3dModel', label: t('inspector.wizard.step1.generate3d'), help: t('inspector.wizard.step1.generate3dHelp') },
+            ] as const"
+            :key="option.key"
+            class="flex items-center justify-between gap-4 px-4 py-3"
+          >
+            <div class="min-w-0">
+              <p :id="`output-${option.key}`" class="text-sm text-slate-800">{{ option.label }}</p>
+              <p class="mt-0.5 text-sm text-slate-500">{{ option.help }}</p>
+            </div>
             <button
               type="button"
               role="switch"
-              :aria-checked="form.needs3dModel"
-              :aria-label="t('inspector.wizard.step1.generate3d')"
+              :aria-checked="form[option.key]"
+              :aria-labelledby="`output-${option.key}`"
               :disabled="submitting"
               class="relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 disabled:cursor-not-allowed disabled:opacity-60"
-              :class="form.needs3dModel ? 'bg-blue-600' : 'bg-slate-300'"
-              @click="form.needs3dModel = !form.needs3dModel"
+              :class="form[option.key] ? 'bg-blue-600' : 'bg-slate-300'"
+              @click="form[option.key] = !form[option.key]"
             >
               <span
-                class="inline-block h-5 w-5 transform rounded-full bg-white shadow-sm transition"
-                :class="form.needs3dModel ? 'translate-x-5' : 'translate-x-0.5'"
+                class="absolute left-0.5 inline-block h-5 w-5 transform rounded-full bg-white shadow-sm transition"
+                :class="form[option.key] ? 'translate-x-5' : 'translate-x-0'"
               />
             </button>
-            <span
-              class="text-sm transition"
-              :class="form.needs3dModel ? 'font-semibold text-blue-700' : 'text-slate-400'"
-            >
-              3D
-            </span>
-            <AppIcon
-              v-if="form.needs3dModel"
-              name="cube"
-              class="h-4 w-4 text-blue-600"
-            />
           </div>
-        </div>
+          <p
+            v-if="noOutput"
+            role="alert"
+            class="mx-4 mb-4 flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700"
+          >
+            <AppIcon name="alert" class="mt-0.5 h-4 w-4 shrink-0" />
+            {{ t('inspector.wizard.step1.needOneOutput') }}
+          </p>
+        </fieldset>
       </div>
 
       <div class="mt-7 flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-5">
@@ -479,7 +546,7 @@ function startOver(): void {
 
         <button
           type="submit"
-          :disabled="submitting"
+          :disabled="submitting || noOutput"
           class="inline-flex items-center justify-center gap-2 rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 disabled:cursor-not-allowed disabled:bg-blue-400"
         >
           <span

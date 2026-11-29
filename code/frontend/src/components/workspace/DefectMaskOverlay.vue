@@ -43,11 +43,18 @@ import { useI18n } from 'vue-i18n'
 
 import AppSpinner from '@/components/AppSpinner.vue'
 import { defectClassStyle, type MaskShape } from '@/utils/defects'
+import type { PaintSettings, PaintStroke } from '@/utils/maskPaint'
 
 const props = withDefaults(
   defineProps<{
     /** Signed URL of the frame; null when the row has no stored object key. */
     src: string | null
+    /**
+     * Original-resolution URL to retry with when the preview derivative is
+     * missing (a legacy frame that has not been backfilled). Null disables the
+     * fallback, which is what callers that already pass an original want.
+     */
+    fallbackSrc?: string | null
     /** Masks to draw, in normalized [0, 1] coordinates. */
     shapes?: MaskShape[]
     alt?: string
@@ -56,13 +63,17 @@ const props = withDefaults(
     fit?: 'width' | 'contain'
     /** Scrim the photo outside the masks (the annotated view). */
     dim?: boolean
+    /** Turns the photo into a drawing surface while set. */
+    paint?: PaintSettings | null
   }>(),
   {
     shapes: () => [],
+    fallbackSrc: null,
     alt: '',
     emptyLabel: '',
     fit: 'width',
     dim: false,
+    paint: null,
   },
 )
 
@@ -77,14 +88,24 @@ const { t } = useI18n()
  */
 const emptyCaption = computed(() => props.emptyLabel || t('inspector.workspace.canvas.noPreview'))
 
+const ERASE_COLOR = '#fb7185'
+
 const emit = defineEmits<{
   /** The object the user clicked on the photo. */
   focus: [shape: MaskShape]
+  /** A finished drag while `paint` is set, in frame coordinates. */
+  paint: [stroke: PaintStroke]
 }>()
 
 type LoadStatus = 'loading' | 'ready' | 'failed'
 
 const status = ref<LoadStatus>('loading')
+/** Whether the preview URL failed and the original is now being tried. */
+const previewFailed = ref(false)
+/** The URL the `<img>` actually requests, which may be the fallback. */
+const displaySrc = computed(() =>
+  previewFailed.value ? props.fallbackSrc ?? props.src : props.src,
+)
 /** The frame's own pixel size, known only after it loads. */
 const natural = ref<{ width: number; height: number } | null>(null)
 const host = ref<HTMLElement | null>(null)
@@ -149,6 +170,7 @@ watch(
     // A new URL means a new frame: drop the old measurements so the box cannot
     // keep the previous frame's ratio.
     status.value = 'loading'
+    previewFailed.value = false
     natural.value = null
     fitted.value = null
   },
@@ -161,6 +183,22 @@ function onLoad(event: Event): void {
   }
   status.value = 'ready'
   measure()
+}
+
+/**
+ * A 404 on a legacy frame's preview should show the frame, not an error.
+ *
+ * Retry once with the original; if that also fails, leave the explicit failed
+ * state so the user knows the signed URL is broken rather than the frame being
+ * empty.
+ */
+function onImageError(): void {
+  if (!previewFailed.value && props.fallbackSrc && props.fallbackSrc !== props.src) {
+    previewFailed.value = true
+    status.value = 'loading'
+    return
+  }
+  status.value = 'failed'
 }
 
 /**
@@ -178,13 +216,145 @@ const drawable = computed(() =>
     .filter((shape) => shape.rings.length > 0),
 )
 
-function pointsOf(ring: { x: number; y: number }[]): string {
-  return ring.map((point) => `${point.x},${point.y}`).join(' ')
+/**
+ * One path for a whole object, so its rings fill with the even-odd rule.
+ *
+ * An erase that leaves a hole produces the outer boundary and the hole's own
+ * ring. Drawn as separate polygons the hole would fill in; as one path with
+ * even-odd fill it stays open, the same rule `containsPoint` uses.
+ */
+function pathOf(rings: { x: number; y: number }[][]): string {
+  return rings
+    .map((ring) => `M${ring.map((point) => `${point.x},${point.y}`).join(' L')} Z`)
+    .join(' ')
 }
 
 function onShapeClick(shape: MaskShape): void {
   emit('focus', shape)
 }
+
+// ------------------------------------------------------------------ painting
+
+/**
+ * Painting is a pointer drag that is recorded here and committed on release.
+ *
+ * Only the pointer path is kept while the drag is in progress. The points are
+ * normalized to the photo, so the stroke survives any resize, and the raster
+ * work happens once, in the parent, when the stroke is complete.
+ */
+const surface = ref<HTMLElement | null>(null)
+const live = ref<{ x: number; y: number }[]>([])
+/** Pointer position in CSS pixels relative to the photo; null when outside. */
+const cursor = ref<{ x: number; y: number } | null>(null)
+let drawing = false
+
+const painting = computed(
+  () => props.paint !== null && status.value === 'ready' && natural.value !== null,
+)
+
+/** Pixels of the photo are the only space the stroke is recorded in. */
+function pointerInPhoto(event: PointerEvent): { x: number; y: number } | null {
+  const element = surface.value
+  if (!element) return null
+  const rect = element.getBoundingClientRect()
+  if (rect.width <= 0 || rect.height <= 0) return null
+  return {
+    x: Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width)),
+    y: Math.min(1, Math.max(0, (event.clientY - rect.top) / rect.height)),
+  }
+}
+
+function onPointerDown(event: PointerEvent): void {
+  if (!painting.value || event.button !== 0) return
+  const point = pointerInPhoto(event)
+  if (!point) return
+  event.preventDefault()
+  surface.value?.setPointerCapture(event.pointerId)
+  drawing = true
+  live.value = [point]
+}
+
+function onPointerMove(event: PointerEvent): void {
+  const element = surface.value
+  if (!element) return
+  const rect = element.getBoundingClientRect()
+  cursor.value = { x: event.clientX - rect.left, y: event.clientY - rect.top }
+  if (!drawing) return
+
+  const point = pointerInPhoto(event)
+  if (!point) return
+  const last = live.value[live.value.length - 1]
+  // Sub-pixel jitter adds vertices without changing the stroke; skip it so a
+  // slow drag does not produce a huge path.
+  if (last && Math.hypot((point.x - last.x) * rect.width, (point.y - last.y) * rect.height) < 1.5) {
+    return
+  }
+  live.value.push(point)
+}
+
+function onPointerUp(event: PointerEvent): void {
+  if (!drawing) return
+  drawing = false
+  surface.value?.releasePointerCapture(event.pointerId)
+  const points = live.value
+  live.value = []
+  if (!props.paint || !natural.value || points.length === 0) return
+  emit('paint', {
+    mode: props.paint.mode,
+    points,
+    widthNorm: props.paint.widthNorm,
+    ratio: natural.value.width / natural.value.height,
+  })
+}
+
+function onPointerLeave(): void {
+  if (!drawing) cursor.value = null
+}
+
+/**
+ * The circle under the pointer is the real brush size, as a share of the photo.
+ *
+ * Moved with `transform`, never `left`/`top`, and kept on its own compositor
+ * layer (`will-change`). Moving it by `left`/`top` made the browser *repaint*
+ * the photo under every position the circle left - including the scrim, whose
+ * SVG `<mask>` Chromium and Safari re-rasterise per dirty rectangle, so those
+ * rectangles came back undimmed: the "light squares" that trailed the brush. A
+ * transformed layer is only re-composited, and nothing underneath is repainted.
+ */
+const cursorStyle = computed((): Record<string, string> => {
+  if (!props.paint || !cursor.value) return {}
+  const color =
+    props.paint.mode === 'erase'
+      ? ERASE_COLOR
+      : defectClassStyle(props.paint.defectClass).stroke
+  return {
+    left: '0',
+    top: '0',
+    width: `${props.paint.widthNorm * 100}%`,
+    aspectRatio: '1',
+    transform: `translate3d(${cursor.value.x}px, ${cursor.value.y}px, 0) translate(-50%, -50%)`,
+    willChange: 'transform',
+    borderColor: color,
+  }
+})
+
+/**
+ * The in-progress stroke, drawn in a box that has the photo's shape. Its width
+ * is in the same units as the stroke itself (frame width), so the preview
+ * matches the committed mask exactly.
+ */
+const liveRatio = computed(() => (natural.value ? natural.value.width / natural.value.height : 4 / 3))
+
+const liveViewBox = computed(() => `0 0 1 ${1 / liveRatio.value}`)
+
+/** Y is divided by the ratio because the box is `1 / ratio` tall in frame-width units. */
+const livePoints = computed(() =>
+  live.value.map((point) => `${point.x},${point.y / liveRatio.value}`).join(' '),
+)
+
+const liveColor = computed(() =>
+  props.paint?.mode === 'brush' ? defectClassStyle(props.paint.defectClass).stroke : ERASE_COLOR,
+)
 </script>
 
 <template>
@@ -193,21 +363,36 @@ function onShapeClick(shape: MaskShape): void {
     class="relative"
     :class="fit === 'contain' ? 'flex h-full w-full items-center justify-center' : 'w-full'"
   >
-    <div class="relative overflow-hidden bg-slate-950" :style="mediaStyle">
+    <div
+      ref="surface"
+      class="relative overflow-hidden bg-slate-950"
+      :class="painting ? 'touch-none cursor-none' : ''"
+      :style="mediaStyle"
+      @pointerdown="onPointerDown"
+      @pointermove="onPointerMove"
+      @pointerup="onPointerUp"
+      @pointercancel="onPointerUp"
+      @pointerleave="onPointerLeave"
+    >
       <img
-        v-if="src"
-        :src="src"
+        v-if="displaySrc"
+        :src="displaySrc"
         :alt="alt"
         loading="lazy"
         decoding="async"
         class="absolute inset-0 h-full w-full object-cover"
         @load="onLoad"
-        @error="status = 'failed'"
+        @error="onImageError"
       />
 
+      <!--
+        Its own compositor layer (`will-change: transform`), so the brush cursor
+        and the stroke preview moving above it never trigger a partial repaint of
+        the masked scrim - see `cursorStyle`.
+      -->
       <svg
         v-if="status === 'ready'"
-        class="pointer-events-none absolute inset-0 h-full w-full"
+        class="pointer-events-none absolute inset-0 h-full w-full will-change-transform"
         viewBox="0 0 1 1"
         preserveAspectRatio="none"
       >
@@ -227,14 +412,13 @@ function onShapeClick(shape: MaskShape): void {
             style="mask-type: luminance"
           >
             <rect x="0" y="0" width="1" height="1" fill="white" />
-            <template v-for="(shape, index) in drawable" :key="index">
-              <polygon
-                v-for="(ring, ringIndex) in shape.rings"
-                :key="ringIndex"
-                :points="pointsOf(ring)"
-                fill="black"
-              />
-            </template>
+            <path
+              v-for="(shape, index) in drawable"
+              :key="index"
+              :d="pathOf(shape.rings)"
+              fill="black"
+              fill-rule="nonzero"
+            />
           </mask>
         </defs>
 
@@ -257,22 +441,58 @@ function onShapeClick(shape: MaskShape): void {
             'cursor-pointer hover:opacity-100',
           ]"
         >
-          <polygon
-            v-for="(ring, ringIndex) in shape.rings"
-            :key="ringIndex"
-            :points="pointsOf(ring)"
+          <path
+            :d="pathOf(shape.rings)"
+            fill-rule="nonzero"
             :fill="defectClassStyle(shape.defectClass).fill"
             :stroke="defectClassStyle(shape.defectClass).stroke"
             :stroke-width="shape.active ? 2.5 : 1.5"
             vector-effect="non-scaling-stroke"
-            class="pointer-events-auto"
+            :class="painting ? 'pointer-events-none' : 'pointer-events-auto'"
             @click.stop="onShapeClick(shape)"
           />
         </g>
       </svg>
 
+      <!--
+        The stroke in progress. A single point is a dab, which a polyline cannot
+        show, so it is drawn as a circle of the same radius.
+      -->
+      <svg
+        v-if="paint && live.length > 0"
+        class="pointer-events-none absolute inset-0 h-full w-full will-change-transform"
+        :viewBox="liveViewBox"
+        preserveAspectRatio="none"
+        :stroke="liveColor"
+        :fill="liveColor"
+        stroke-opacity="0.6"
+        fill-opacity="0.6"
+      >
+        <circle
+          v-if="live.length === 1"
+          :cx="live[0]!.x"
+          :cy="live[0]!.y / liveRatio"
+          :r="paint.widthNorm / 2"
+          stroke="none"
+        />
+        <polyline
+          v-else
+          :points="livePoints"
+          fill="none"
+          :stroke-width="paint.widthNorm"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        />
+      </svg>
+
       <div
-        v-if="status === 'loading' && src"
+        v-if="painting && cursor"
+        class="pointer-events-none absolute rounded-full border-2 shadow-[0_0_0_1px_rgba(0,0,0,0.55)]"
+        :style="cursorStyle"
+      />
+
+      <div
+        v-if="status === 'loading' && displaySrc"
         class="absolute inset-0 flex items-center justify-center bg-slate-900/90 text-slate-400"
       >
         <AppSpinner :label="t('inspector.workspace.canvas.loading')" />

@@ -10,9 +10,9 @@
  *
  * The translated surfaces are the auth screens, the signed-in shell, the
  * dashboard, the whole creation wizard (details, upload, processing), the
- * workspace and the 3D model page - viewer included; what is left is the frame
- * inspector's empty state, the profile placeholder and the Admin area, which
- * still read from their own English literals. Their keys belong in their own
+ * workspace, the 3D model page - viewer included - and the profile page; what
+ * is left is the frame inspector's empty state and the Admin area, which still
+ * read from their own English literals. Their keys belong in their own
  * namespaces (`inspector.*`, `admin.*`) as they get translated - nothing here
  * needs to change to add them.
  *
@@ -33,14 +33,10 @@ import uk from './locales/uk.json'
  * is the one label a reader may not recognise. `dateLocale` is the Intl tag
  * behind the code: a bare `en` formats dates US-style ("Oct 14, 2026"), while
  * the screens are laid out around "14 Oct 2026".
- *
- * `shortLabel` is the code the compact header switch shows. `UA` rather than
- * the ISO 639-1 `uk` on purpose: Ukrainian interfaces write it that way, and
- * "UK" in a language button is read as the United Kingdom.
  */
 export const SUPPORTED_LOCALES = [
-  { code: 'en', label: 'English', shortLabel: 'EN', dateLocale: 'en-GB' },
-  { code: 'uk', label: 'Українська', shortLabel: 'UA', dateLocale: 'uk-UA' },
+  { code: 'en', label: 'English', dateLocale: 'en-GB' },
+  { code: 'uk', label: 'Українська', dateLocale: 'uk-UA' },
 ] as const
 
 export type AppLocale = (typeof SUPPORTED_LOCALES)[number]['code']
@@ -48,16 +44,30 @@ export type AppLocale = (typeof SUPPORTED_LOCALES)[number]['code']
 /** Inferred from `en.json`; every other catalogue must match it. */
 export type MessageSchema = typeof en
 
-/** What the untranslated screens are written in. */
-const DEFAULT_LOCALE: AppLocale = 'en'
+/**
+ * The language a first visit starts in. The system is built for Ukrainian
+ * inspectors, so Ukrainian - English stays one click away in the switcher.
+ */
+const DEFAULT_LOCALE: AppLocale = 'uk'
+
+/**
+ * What a message missing from the active catalogue falls back to, and what the
+ * untranslated screens are written in. English, because `en.json` is the schema
+ * source of truth (see the header) and so never lacks a key.
+ */
+const FALLBACK_LOCALE: AppLocale = 'en'
 
 function isSupported(value: unknown): value is AppLocale {
   return SUPPORTED_LOCALES.some(({ code }) => code === value)
 }
 
 /**
- * The locale to start in: the reader's own last choice, else what their browser
- * asks for (`uk-UA` -> `uk`), else English.
+ * The locale to start in: the reader's own last choice, else Ukrainian.
+ *
+ * The browser's `navigator.languages` is deliberately not consulted: it used
+ * to win over the default, so a laptop with an English OS - a typical demo or
+ * defence machine - opened the app in English. The product language is a
+ * decision of this app, not of the machine it is shown on.
  *
  * The stored value is validated rather than trusted - storage is editable and
  * survives upgrades that may drop a language.
@@ -65,12 +75,6 @@ function isSupported(value: unknown): value is AppLocale {
 function initialLocale(): AppLocale {
   const stored = readStoredLocale()
   if (isSupported(stored)) return stored
-
-  for (const tag of navigator.languages ?? []) {
-    const base = tag.toLowerCase().split('-')[0]
-    if (base !== undefined && isSupported(base)) return base
-  }
-
   return DEFAULT_LOCALE
 }
 
@@ -100,15 +104,15 @@ function ukrainianPlural(choice: number, choicesLength: number): number {
 export const i18n = createI18n<[MessageSchema], AppLocale, false>({
   legacy: false,
   locale: initialLocale(),
-  fallbackLocale: DEFAULT_LOCALE,
+  fallbackLocale: FALLBACK_LOCALE,
   messages: { en, uk },
   pluralRules: { uk: ukrainianPlural },
 })
 
 /**
  * The Intl locale behind an app locale code, for `Intl.DateTimeFormat` and
- * friends. Unknown codes fall back to English - the same policy as the boot
- * locale, and never a crash for a value that came out of storage.
+ * friends. Unknown codes fall back to English - the same policy as the message
+ * fallback, and never a crash for a value that came out of storage.
  */
 export function dateLocaleFor(locale: string): string {
   const option = SUPPORTED_LOCALES.find((candidate) => candidate.code === locale)
