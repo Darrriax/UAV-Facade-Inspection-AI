@@ -110,20 +110,23 @@ class ImageService:
         stored_keys: list[str] = []
         try:
             for image_id, key, upload in prepared:
-                upload.fileobj.seek(0)
-                self.storage.upload_stream(upload.fileobj, key, upload.content_type)
-                stored_keys.append(key)
+                # Previews first: boto3's ``upload_fileobj`` closes the stream it
+                # uploads, so resizing after it failed with "I/O operation on
+                # closed file" and every frame lost its preview and thumbnail.
                 try:
                     stored_keys.extend(
                         self._store_previews(project.id, image_id, upload.fileobj)
                     )
                 except Exception:
-                    # Derivatives are an optimisation; an upload that stored the
-                    # original must not fail because a resize did. The frame
-                    # endpoint falls back to the original URL.
+                    # Derivatives are an optimisation; an upload must not fail
+                    # because a resize did. The frame endpoint falls back to the
+                    # original URL.
                     logger.warning(
                         "Could not create previews for image %s", image_id, exc_info=True
                     )
+                upload.fileobj.seek(0)
+                self.storage.upload_stream(upload.fileobj, key, upload.content_type)
+                stored_keys.append(key)
         except Exception:
             self._rollback_objects(stored_keys)
             raise

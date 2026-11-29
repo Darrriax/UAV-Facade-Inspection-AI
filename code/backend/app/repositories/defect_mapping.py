@@ -39,10 +39,14 @@ class DefectGroup3DRepository(BaseRepository[DefectGroup3D]):
         would make the same scene look different between requests even though
         nothing changed. Class first, then the source count, then the id gives
         the important patches a fixed position and is deterministic for ties.
+        A group whose source masks were all deleted in 2D (its links went with
+        them by ``ON DELETE CASCADE``) is left out, so it vanishes from the 3D
+        view at once instead of waiting for the debounced re-mapping.
         """
         statement = (
             select(DefectGroup3D)
             .where(DefectGroup3D.model_3d_id == model_3d_id)
+            .where(_source_count() > 0)
             .options(selectinload(DefectGroup3D.defect_maps))
             .order_by(
                 DefectGroup3D.defect_class,
@@ -79,7 +83,8 @@ class DefectGroup3DRepository(BaseRepository[DefectGroup3D]):
         the previous reconstruction, so counting every model would report each
         defect once per rebuild. A project with no model, or one whose mapping
         produced no groups, is absent from the result - which is what lets the
-        caller fall back to the per-frame object counts.
+        caller fall back to the per-frame object counts. Groups with no source
+        link left are skipped for the same reason as in :meth:`list_for_model`.
         """
         if not project_ids:
             return {}
@@ -96,6 +101,11 @@ class DefectGroup3DRepository(BaseRepository[DefectGroup3D]):
             select(Model3D.project_id, DefectGroup3D.defect_class, func.count())
             .join(DefectGroup3D, DefectGroup3D.model_3d_id == Model3D.id)
             .where(Model3D.id.in_(latest_model_ids))
+            .where(
+                select(DefectMap3D.group_id)
+                .where(DefectMap3D.group_id == DefectGroup3D.id)
+                .exists()
+            )
             .group_by(Model3D.project_id, DefectGroup3D.defect_class)
         )
         counts: dict[uuid.UUID, dict[str, int]] = {}
