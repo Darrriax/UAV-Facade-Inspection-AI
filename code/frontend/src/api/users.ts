@@ -18,7 +18,7 @@ import type {
 } from '@/types/api'
 
 // ------------------------------------------------------------------- profile
-/** `PATCH /users/me` - names, country, age, phone, password, photo key. */
+/** `PATCH /users/me` - names, phone, UAV type, password, photo key. */
 export function updateMyProfile(payload: MyProfileUpdatePayload): Promise<User> {
   return apiRequest<User>('/users/me', { method: 'PATCH', body: payload })
 }

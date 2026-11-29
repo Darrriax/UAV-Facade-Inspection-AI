@@ -13,7 +13,7 @@ import logging
 import uuid
 from collections.abc import Sequence
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -120,12 +120,19 @@ class DefectService:
             latest.setdefault(project_id, model_id)
         if not latest:
             return {}
+        # A group's photo count is the number of its source links.
+        sizes = (
+            select(DefectMap3D.group_id, func.count().label("source_count"))
+            .group_by(DefectMap3D.group_id)
+            .subquery()
+        )
         rows = self.session.execute(
-            select(DefectMap3D.defect_id, DefectGroup3D.source_count)
+            select(DefectMap3D.defect_id, sizes.c.source_count)
             .join(DefectGroup3D, DefectGroup3D.id == DefectMap3D.group_id)
+            .join(sizes, sizes.c.group_id == DefectMap3D.group_id)
             .where(
                 DefectMap3D.defect_id.in_([defect.id for defect in defects]),
-                DefectMap3D.model_3d_id.in_(list(latest.values())),
+                DefectGroup3D.model_3d_id.in_(list(latest.values())),
             )
         )
         return {defect_id: count for defect_id, count in rows}
@@ -352,9 +359,6 @@ class DefectService:
                 "predicted_class": operation.predicted_class,
                 "confidence_score": operation.confidence_score,
                 "mask_polygon": _rings(operation.mask_polygon),
-                "raw_mask_polygon": (
-                    _rings(operation.raw_mask_polygon) if operation.raw_mask_polygon else None
-                ),
                 "is_verified": operation.is_verified,
                 "object_index": restored_index[key],
                 "comment": operation.comment,
