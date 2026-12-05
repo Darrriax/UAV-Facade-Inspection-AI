@@ -188,7 +188,7 @@ otherwise `landingRouteFor(role)` from `src/router/routes/index.ts`.
   `InspectionImage.s3_path`, `profile_photo_s3_path`), never URLs. Presigned
   URLs are requested when a screen needs bytes, because they expire.
 - `POST /projects/{id}/images` takes repeated `files` parts, max 100 files and
-  25 MiB each (`MAX_FILES_PER_UPLOAD`, `MAX_FILE_BYTES` are exported for the UI
+  200 MiB each (`MAX_FILES_PER_UPLOAD`, `MAX_FILE_BYTES` are exported for the UI
   to pre-validate). `task_id: null` means stored-but-not-queued: offer a
   re-queue, never a re-upload.
 - `POST /projects/{id}/main-photo` takes a single `file` part. It is a separate

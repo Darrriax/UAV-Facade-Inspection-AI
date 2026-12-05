@@ -6,8 +6,16 @@ docs-additional/system_architecture_context.md
 .venv
 .env.local
 .env.*.local
-.freebuff
 # Agent context file for this workspace; local only, not part of the shared repo.
 /CLAUDE.md
 # UAV datasets and other large local inputs are not versioned.
 /partOfBuildingUAVPhotos/
+# Local scratch and tool folders
+.tmp/
+.cloud-attachments/
+docs/_tmp_insert/
+__pycache__/
+*.py[cod]
+.DS_Store
+.freebuff
+~$*
