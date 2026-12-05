@@ -14,11 +14,14 @@ photo marks is covered on the mesh - a long crack seen in several photos adds
 their segments together instead of collapsing to whichever frame was picked as
 a template.
 
-Inputs come from three places:
+Inputs come from these places:
 
 * the defect rows (normalized polygon rings),
-* the original JPEG's EXIF/XMP (GPS position and DJI gimbal yaw/pitch/roll),
-* the georeferenced GLB (its ``CESIUM_RTC`` centre and mesh triangles).
+* the GLB's mesh triangles,
+* the camera poses ODM solved, stored next to the model (``shots.geojson`` or
+  OpenSfM's ``reconstruction.json``), found by the frame's file name,
+* as a fallback, the original JPEG's EXIF/XMP (GPS position and DJI gimbal
+  yaw/pitch/roll) together with the GLB's ``CESIUM_RTC`` centre.
 
 The projection is deliberately done in the **worker**, not in the API. Draco
 decoding, ``trimesh``, ``rtree`` and the triangle-level visibility pass are
@@ -30,13 +33,18 @@ Coordinate system
 -----------------
 ODM's georeferenced GLB keeps its vertices in a projected UTM frame, with a
 ``CESIUM_RTC`` translation. The browser renders those local coordinates as-is.
-We therefore convert each photo's GPS to UTM, subtract the GLB centre, and keep
-the resulting XYZ in the same frame as the mesh. Z is altitude, matching the
-viewer's Z-up convention.
+A solved pose from ``reconstruction.json`` is already in that frame; a pose
+from EXIF is made by converting the photo's GPS to UTM and subtracting the GLB
+centre. Z is altitude, matching the viewer's Z-up convention.
 
-A camera with no GPS, no gimbal orientation, or no 35 mm-equivalent focal
-length is skipped rather than guessed at: a wrong projection is worse than an
-absent overlay, and the visible mesh remains useful.
+A sortie without GPS (UAV2K) gives a GLB with no ``CESIUM_RTC``: its mesh and
+``reconstruction.json`` share OpenSfM's local frame, so the solved poses still
+fit it, but the frame is not metric. The metre thresholds below then count in
+reconstruction units, whose scale is arbitrary.
+
+A frame with no solved pose and no usable EXIF (GPS, gimbal orientation, 35
+mm-equivalent focal length) is skipped rather than guessed at: a wrong
+projection is worse than an absent overlay, and the visible mesh remains useful.
 """
 
 from __future__ import annotations
@@ -76,26 +84,41 @@ _HEADER_BYTES = 256 * 1024
 #: a long crack is covered by several photos, each seeing a different segment,
 #: and neighbouring segments join here. This is a grouping tolerance, not a
 #: measurement: same-class damage further apart than this stays a second defect.
-_GROUP_DISTANCE_METERS = 1.5
+_GROUP_DISTANCE_METERS = 0.3
 
 #: Cap on the number of points per patch used for pairwise grouping. The
 #: distance only needs the closest region; a representative sample is enough.
 _GROUP_SAMPLE_LIMIT = 400
 
-#: A triangle whose corners span more than this in Z is not a piece of one
-#: surface: the mask crossed a silhouette and its corners landed on different
-#: storeys. On this project a legitimate roof decal spans well under a metre per
-#: triangle, while the mask that bridged the roof edge dropped 6.6 m. The check
-#: is per triangle, so the rest of a mask that crossed an edge is kept.
-_MAX_PATCH_TRIANGLE_Z_SPAN_METERS = 1.5
+#: How much longer a decal edge may be on the surface than the same pixel
+#: distance would be on a wall facing the camera, before the edge counts as a
+#: bridge between two surfaces and its triangle is dropped.
+#:
+#: A mask that touches a silhouette has neighbouring pixels on the roof and on
+#: the ground behind it; the triangle between them bridges the gap and turns a
+#: thin crack into a wide band. Measured as a ratio, the test needs no unit:
+#: a sortie without GPS is reconstructed at an arbitrary scale, and the former
+#: absolute 1.5 m edge limit cut 98.5 % of the UAV2K masks' area away. A surface
+#: seen at incidence angle a stretches an edge by up to 1/cos(a), so 8 still
+#: keeps a wall seen 83 degrees off its normal; a silhouette jump is a depth
+#: change of metres over a few pixels, a stretch in the hundreds or more.
+#: Measured on 2026-12-02 over every candidate edge (UAV2K / Old building /
+#: OldBuilding 30.11): 99 % stretch at most 1.8 / 5.9 / 5.2, while 0.3 / 0.9 /
+#: 0.6 % exceed 8 and reach 29 / 334 / 599 at the 99.9th percentile. The old
+#: absolute limits let 519 and 1400 such edges (stretch up to 647) through on
+#: the two Old building projects.
+_MAX_PATCH_STRETCH = 8.0
 
-#: A projected triangle whose 3D edge is longer than this is almost always a
-#: bridge between two surfaces, not a piece of the mask. This happens when a
-#: mask touches a silhouette: neighbouring mask pixels can land on the roof and
-#: on the ground behind it. Such a bridge turns a thin crack into a wide band,
-#: so reject it rather than drawing it. Open spalling patches are well under a
-#: metre wide, and hand-drawn crack boundaries are much denser than this.
-_MAX_PATCH_EDGE_METERS = 1.5
+#: The mask interior is sampled on a pixel grid so the decal follows the
+#: surface instead of spanning it with flat chords. The step adapts to the
+#: mask: about 32 samples across, never finer than 8 px nor coarser than 16 px,
+#: unless the mask is so large that this would exceed the point cap below.
+_MASK_GRID_MIN_STEP_PX = 8.0
+_MASK_GRID_MAX_STEP_PX = 16.0
+_MASK_GRID_SAMPLES_ACROSS = 32.0
+#: Upper bound on interior samples per ring: every sample is one ray, and the
+#: worker casts them without Embree (see `_RAY_PAIR_BUDGET`).
+_MASK_GRID_MAX_POINTS = 1500
 
 #: Lift each decal vertex towards its source camera. A decal is a flat triangle
 #: between three surface hits; a rough roof can rise above that plane between
@@ -163,9 +186,15 @@ _SOLVED_MATCH_METERS = 1.0
 
 @dataclass(frozen=True)
 class SolvedCamera:
-    """One bundle-adjusted shot: where it was taken and how it saw the scene."""
+    """One bundle-adjusted shot: where it was taken and how it saw the scene.
 
-    position: np.ndarray
+    ``name`` is the shot's key in ``reconstruction.json``, the file name the
+    frame was uploaded to ODM under. ``position`` is the shot's EXIF GPS
+    position, ``None`` for a frame without GPS.
+    """
+
+    name: str
+    position: np.ndarray | None
     pose: CameraPose
 
 
@@ -239,42 +268,83 @@ class DefectMappingService:
             mesh_path = self._download_model(model, workdir)
             mesh = _load_mesh(mesh_path)
             center = _read_glb_rtc_center(mesh_path)
-            if center is None:
-                raise DefectMappingError(
-                    "The GLB has no CESIUM_RTC centre; its vertices cannot be "
-                    "related to the photos' GPS coordinates."
-                )
 
-            solved = _reconstruction_cameras(self.model_storage, model, workdir)
+            # shots.geojson holds absolute UTM centres and is only usable
+            # against the GLB's centre; ODM writes it for georeferenced runs.
+            by_name = (
+                _report_cameras(self.model_storage, model, workdir, center)
+                if center is not None
+                else {}
+            )
+            solved = (
+                [] if by_name else _reconstruction_cameras(self.model_storage, model, workdir)
+            )
+            if not by_name and not solved and center is None:
+                raise DefectMappingError(
+                    "The GLB has no CESIUM_RTC centre and the model has no stored "
+                    "reconstruction; its vertices cannot be related to the photos."
+                )
+            solved_by_name: dict[str, CameraPose] = {}
+            for camera in solved:
+                solved_by_name.setdefault(camera.name, camera.pose)
+                solved_by_name.setdefault(Path(camera.name).stem, camera.pose)
             camera_cache: dict[uuid.UUID, CameraPose | None] = {}
             mapped: list[MappedDefect] = []
             for defect in defects:
                 image = defect.image
                 if image is None or not image.s3_path:
                     continue
-                if image.id not in camera_cache:
-                    camera_cache[image.id] = self._camera_for_image(image, center, workdir)
-                exif_pose = camera_cache[image.id]
-                if exif_pose is None:
-                    logger.warning(
-                        "Skipping defect %s: frame %s has no usable EXIF camera metadata",
-                        defect.id,
-                        Path(image.file_path).name,
-                    )
-                    continue
-                if solved:
-                    camera = _closest_solved(solved, exif_pose.origin)
-                    if camera is None:
+                # The build uploads each frame under its storage key's file name,
+                # and ODM keeps that name for the solved shot.
+                frame_name = Path(image.s3_path).name
+                named_pose = solved_by_name.get(frame_name) or solved_by_name.get(
+                    Path(frame_name).stem
+                )
+                if by_name:
+                    pose = by_name.get(frame_name)
+                    if pose is None:
                         logger.warning(
-                            "Skipping defect %s: no solved camera was taken from the "
-                            "position of frame %s",
+                            "Skipping defect %s: frame %s has no solved camera in the "
+                            "reconstruction",
                             defect.id,
                             Path(image.file_path).name,
                         )
                         continue
-                    pose = camera.pose
+                elif named_pose is not None:
+                    # Found by name in reconstruction.json: no EXIF needed.
+                    pose = named_pose
+                elif center is None:
+                    logger.warning(
+                        "Skipping defect %s: frame %s has no solved camera in the "
+                        "reconstruction, and the model is not georeferenced",
+                        defect.id,
+                        Path(image.file_path).name,
+                    )
+                    continue
                 else:
-                    pose = exif_pose
+                    if image.id not in camera_cache:
+                        camera_cache[image.id] = self._camera_for_image(image, center, workdir)
+                    exif_pose = camera_cache[image.id]
+                    if exif_pose is None:
+                        logger.warning(
+                            "Skipping defect %s: frame %s has no usable EXIF camera metadata",
+                            defect.id,
+                            Path(image.file_path).name,
+                        )
+                        continue
+                    if solved:
+                        camera = _closest_solved(solved, exif_pose.origin)
+                        if camera is None:
+                            logger.warning(
+                                "Skipping defect %s: no solved camera was taken from the "
+                                "position of frame %s",
+                                defect.id,
+                                Path(image.file_path).name,
+                            )
+                            continue
+                        pose = camera.pose
+                    else:
+                        pose = exif_pose
 
                 rings = _mask_rings_pixels(defect.mask_polygon, pose)
                 if not rings:
@@ -779,6 +849,98 @@ def _camera_pose(metadata: CameraMetadata, center: np.ndarray) -> CameraPose | N
     )
 
 
+def _report_cameras(
+    storage: StorageBackend,
+    model: Model3D,
+    workdir: Path,
+    center: np.ndarray,
+) -> dict[str, CameraPose]:
+    """Solved poses from ODM's ``shots.geojson``, keyed by frame file name.
+
+    This is what the worker stores since 2026-12-01 (see
+    ``photogrammetry.RECONSTRUCTION_FILES``). Each feature carries the shot's
+    bundle-adjusted centre in absolute UTM and its world-to-camera rotation in
+    the mesh's frame, so the centre minus the GLB's ``CESIUM_RTC`` centre is the
+    camera in mesh coordinates. Frames are matched by file name, not position:
+    the solved centre differs from the EXIF one by decimetres, about as much as
+    two neighbouring frames of a hovering sortie.
+
+    ``{}`` means the model has no such file (built earlier); a file that exists
+    but does not parse fails the rebuild, as in `_reconstruction_cameras`.
+    """
+    prefix = str(Path(model.s3_path).parent)
+    try:
+        shots_path = storage.download_to(f"{prefix}/shots.geojson", workdir / "shots.geojson")
+    except StorageError:
+        return {}
+    try:
+        cameras_path = storage.download_to(f"{prefix}/cameras.json", workdir / "cameras.json")
+    except StorageError as exc:
+        raise DefectMappingError(
+            f"Model {model.id} stores shots.geojson but no cameras.json"
+        ) from exc
+
+    try:
+        features = json.loads(shots_path.read_text(encoding="utf-8")).get("features")
+        cameras = json.loads(cameras_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, AttributeError) as exc:
+        raise DefectMappingError(
+            f"The stored camera files for model {model.id} are not valid: {exc}"
+        ) from exc
+    if not isinstance(features, list) or not features:
+        raise DefectMappingError(f"Model {model.id}: shots.geojson contains no shots")
+    if not isinstance(cameras, dict) or not cameras:
+        raise DefectMappingError(f"Model {model.id}: cameras.json is empty or not an object")
+
+    _warn_about_distortion(model, cameras)
+
+    poses: dict[str, CameraPose] = {}
+    unusable: list[str] = []
+    for feature in features:
+        properties = feature.get("properties") if isinstance(feature, dict) else None
+        if not isinstance(properties, dict):
+            unusable.append("feature without properties")
+            continue
+        name = str(properties.get("filename"))
+        try:
+            rotation = np.asarray(properties["rotation"], dtype=float)
+            position = np.asarray(properties["translation"], dtype=float).reshape(3)
+            # ODM names a shot's camera with a "v2 " prefix that cameras.json lacks.
+            camera = str(properties["camera"])
+            if camera not in cameras:
+                camera = camera.removeprefix("v2 ")
+            # `_shot_pose` takes OpenSfM's ``x_cam = R x_world + t``; here the
+            # centre C is given, and t = -R C.
+            matrix = _rotation_from_axis_angle(rotation.reshape(3))
+            shot = {
+                "camera": camera,
+                "rotation": rotation.tolist(),
+                "translation": (-(matrix @ (position - center))).tolist(),
+            }
+            poses[name] = _shot_pose(shot, cameras)
+        except KeyError as exc:
+            unusable.append(f"{name}: missing {exc}")
+        except (TypeError, ValueError) as exc:
+            unusable.append(f"{name}: {exc}")
+
+    if unusable:
+        logger.warning(
+            "Model %s: %d of %d solved shot(s) are unusable (%s%s)",
+            model.id,
+            len(unusable),
+            len(features),
+            "; ".join(unusable[:5]),
+            "; ..." if len(unusable) > 5 else "",
+        )
+    if not poses:
+        raise DefectMappingError(
+            f"Model {model.id}: none of the {len(features)} solved shots could be turned "
+            f"into a camera pose ({'; '.join(unusable[:3])})"
+        )
+    logger.info("Model %s: loaded %d solved camera pose(s)", model.id, len(poses))
+    return poses
+
+
 def _reconstruction_cameras(
     storage: StorageBackend,
     model: Model3D,
@@ -792,8 +954,9 @@ def _reconstruction_cameras(
     ``camera_models.json`` holds the intrinsics. Projecting a mask through these
     poses reproduces the surface the photo actually shows; EXIF GPS and gimbal
     angles are a per-frame estimate and land a metre away. Each pose keeps the
-    shot's EXIF position so the caller can match a frame to it - ODM renames
-    uploads to UUIDs, so filenames do not survive the round trip.
+    shot's key, which is the file name the frame was uploaded under, and its
+    EXIF GPS position when it has one: the caller matches a frame by name and
+    falls back to the position.
 
     A model with no stored files is not an error: it predates this path, and the
     caller falls back to EXIF. Files that exist but do not parse *are* an error.
@@ -809,7 +972,7 @@ def _reconstruction_cameras(
         logger.info(
             "Model %s has no stored reconstruction; masks fall back to EXIF poses", model.id
         )
-        return {}
+        return []
 
     try:
         cameras_path = storage.download_to(
@@ -833,10 +996,24 @@ def _reconstruction_cameras(
             f"Model {model.id}: reconstruction.json must hold a list of reconstructions, "
             f"found {type(reconstructions).__name__}"
         )
-    if len(reconstructions) != 1:
-        raise DefectMappingError(
-            f"Model {model.id}: reconstruction.json must hold exactly one reconstruction, "
-            f"found {len(reconstructions)}"
+    if not reconstructions:
+        raise DefectMappingError(f"Model {model.id}: reconstruction.json is empty")
+    # OpenSfM splits a sortie it cannot connect into several reconstructions,
+    # each in its own frame; without GPS nothing ties them together (UAV2K:
+    # 6). ODM densifies and meshes only the first, the largest
+    # (``undistort.run_dataset(..., 0, ...)`` in ODM's ``opendm/osfm.py``), so
+    # only its shots are in the mesh's frame. Frames of the other parts are
+    # left to the per-frame fallback.
+    if len(reconstructions) > 1:
+        dropped = sum(
+            len(part.get("shots") or {}) for part in reconstructions[1:] if isinstance(part, dict)
+        )
+        logger.warning(
+            "Model %s: reconstruction.json holds %d reconstructions; using the first, "
+            "which the mesh was built from, and ignoring %d shot(s) of the others",
+            model.id,
+            len(reconstructions),
+            dropped,
         )
     shots = reconstructions[0].get("shots") if isinstance(reconstructions[0], dict) else None
     if not isinstance(shots, dict) or not shots:
@@ -853,14 +1030,15 @@ def _reconstruction_cameras(
     for identifier, shot in shots.items():
         try:
             pose = _shot_pose(shot, camera_models)
-            position = np.asarray(shot["gps_position"], dtype=float).reshape(3)
+            gps = shot.get("gps_position")
+            position = None if gps is None else np.asarray(gps, dtype=float).reshape(3)
         except KeyError as exc:
             unusable.append(f"{identifier}: missing {exc}")
             continue
         except (TypeError, ValueError) as exc:
             unusable.append(f"{identifier}: {exc}")
             continue
-        solved.append(SolvedCamera(position=position, pose=pose))
+        solved.append(SolvedCamera(name=str(identifier), position=position, pose=pose))
 
     if unusable:
         logger.warning(
@@ -977,9 +1155,12 @@ def _closest_solved(
 ) -> SolvedCamera | None:
     """The shot taken from ``position``, within a metre, or ``None``.
 
-    ODM renames uploads to UUIDs, so a frame cannot be matched by filename; the
+    The fallback for a frame whose file name is not among the shots: the
     position both sides read from the same EXIF tag identifies it instead.
     """
+    solved = [camera for camera in solved if camera.position is not None]
+    if not solved:
+        return None
     positions = np.asarray([camera.position for camera in solved])
     distances = np.linalg.norm(positions - position, axis=1)
     index = int(np.argmin(distances))
@@ -1067,103 +1248,181 @@ def _project_mask_patch(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Project the mask polygons onto the surface as a decal.
 
-    The triangles come from the mask, not from the mesh. Each ring vertex is
-    ray-cast to the first visible surface, then the ring is triangulated in
-    image space (ear clipping) and those triangles are lifted to 3D. A thin
-    crack therefore remains a thin strip even when the reconstructed roof uses
-    metre-wide triangles. A ring whose triangulation fails falls back to a
-    centroid fan; that is still a shaped patch, and no mesh triangles are
-    painted wholesale.
+    The triangles come from the mask, not from the mesh: each ring is
+    triangulated in image space (its outline plus a grid of interior samples,
+    see `_mask_mesh_2d`), every vertex is ray-cast to the first visible
+    surface, and the triangles are lifted to 3D. A thin crack therefore
+    remains a thin strip even when the reconstruction uses metre-wide
+    triangles, and a large spall follows the relief of the wall rather than
+    spanning it with flat chords that sink into a rough mesh.
+
+    Triangles with a vertex that missed the mesh, or an edge stretched like a
+    bridge across a silhouette (`_filter_stretched_triangles`), are dropped;
+    the rest of the mask is kept.
     """
     all_vertices: list[np.ndarray] = []
-    all_faces: list[tuple[int, int, int]] = []
+    all_faces: list[np.ndarray] = []
     offset = 0
     for ring in rings:
         ring = _clean_ring(ring)
         if len(ring) < 3:
             continue
-        hits = _raycast_pixels(mesh, pose, ring)
-        valid = np.isfinite(hits).all(axis=1)
-        if valid.sum() < 3:
+        pixels, faces = _mask_mesh_2d(ring)
+        if len(faces) == 0:
             continue
-
-        triangles = _triangulate_ring(ring)
-        specs: list[tuple[int, int, int]] = []
-        centroid_hit: np.ndarray | None = None
-        if triangles:
-            # Some boundary pixels may miss the mesh (a mask can run a few
-            # pixels past a silhouette). Drop only those triangles; the shape
-            # is still defined by the surviving pieces.
-            specs = [
-                triangle
-                for triangle in triangles
-                if all(valid[index] for index in triangle)
-            ]
-        else:
-            # A self-intersecting ring has no ear. A fan from the centroid still
-            # gives a visible, approximately shaped patch rather than dropping
-            # it.
-            centroid = ring.mean(axis=0, keepdims=True)
-            centroid_hit = _raycast_pixels(mesh, pose, centroid)
-            if not np.isfinite(centroid_hit).all():
-                continue
-            specs = [
-                (index, (index + 1) % len(ring), -1)
-                for index in range(len(ring))
-                if valid[index] and valid[(index + 1) % len(ring)]
-            ]
-
-        patch = _filter_long_triangles(hits, specs, centroid_hit)
+        hits = _raycast_pixels(mesh, pose, pixels)
+        patch = _filter_stretched_triangles(pose, pixels, hits, faces)
         if patch is None:
             continue
         local, local_faces = patch
         all_vertices.append(local)
-        all_faces.extend(
-            (first + offset, second + offset, third + offset)
-            for first, second, third in local_faces
-        )
+        all_faces.append(local_faces + offset)
         offset += len(local)
 
-    if not all_vertices or not all_faces:
+    if not all_vertices:
         return np.empty((0, 3), dtype=float), np.empty((0, 3), dtype=int)
-    return np.vstack(all_vertices), np.asarray(all_faces, dtype=int)
+    return np.vstack(all_vertices), np.vstack(all_faces).astype(int)
 
 
-def _filter_long_triangles(
-    vertices: np.ndarray,
-    specs: Sequence[tuple[int, int, int]],
-    centroid: np.ndarray | None,
+def _mask_mesh_2d(ring: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Triangulate one mask ring in pixels: its outline plus interior samples.
+
+    The outline is densified to the grid step, so a long straight mask edge
+    is also followed across the relief, and interior samples closer than half
+    a step to the outline are left out, so no sliver triangles form against
+    it. The points are Delaunay-triangulated and a triangle is kept when its
+    centroid lies inside the ring (even-odd, so a self-intersecting ring
+    behaves like its filled drawing). A thin crack gets no interior samples
+    and is triangulated from its outline alone, as before.
+
+    Falls back to ear clipping of the outline if Qhull rejects the points.
+    """
+    area = abs(_signed_area(ring))
+    if area < 1e-9:
+        return np.empty((0, 2)), np.empty((0, 3), dtype=int)
+    step = float(
+        np.clip(
+            math.sqrt(area) / _MASK_GRID_SAMPLES_ACROSS,
+            _MASK_GRID_MIN_STEP_PX,
+            _MASK_GRID_MAX_STEP_PX,
+        )
+    )
+    step = max(step, math.sqrt(area / _MASK_GRID_MAX_POINTS))
+
+    outline = _densify_ring(ring, step)
+    low = ring.min(axis=0) + step / 2.0
+    high = ring.max(axis=0)
+    xs = np.arange(low[0], high[0], step)
+    ys = np.arange(low[1], high[1], step)
+    if len(xs) and len(ys):
+        grid = np.stack(np.meshgrid(xs, ys), axis=-1).reshape(-1, 2)
+        grid = grid[_points_in_ring(grid, ring)]
+        if len(grid):
+            grid = grid[_distance_to_ring(grid, ring) >= step / 2.0]
+    else:
+        grid = np.empty((0, 2))
+    pixels = np.vstack([outline, grid]) if len(grid) else outline
+
+    try:
+        from scipy.spatial import Delaunay, QhullError
+
+        triangles = Delaunay(pixels).simplices
+    except (ImportError, QhullError, ValueError):
+        faces = np.asarray(_triangulate_ring(ring), dtype=int).reshape(-1, 3)
+        return ring, faces
+    centroids = pixels[triangles].mean(axis=1)
+    faces = triangles[_points_in_ring(centroids, ring)]
+    return pixels, np.asarray(faces, dtype=int).reshape(-1, 3)
+
+
+def _densify_ring(ring: np.ndarray, step: float) -> np.ndarray:
+    """The ring with points inserted so no outline segment is longer than ``step``."""
+    following = np.roll(ring, -1, axis=0)
+    lengths = np.linalg.norm(following - ring, axis=1)
+    pieces: list[np.ndarray] = []
+    for start, end, length in zip(ring, following, lengths):
+        count = max(1, int(math.ceil(length / step)))
+        fractions = np.arange(count, dtype=float)[:, None] / count
+        pieces.append(start + (end - start) * fractions)
+    return np.vstack(pieces)
+
+
+#: Points per chunk for the point-versus-outline tests below, so a large mask
+#: never builds a points x segments matrix of hundreds of megabytes.
+_RING_TEST_CHUNK = 512
+
+
+def _points_in_ring(points: np.ndarray, ring: np.ndarray) -> np.ndarray:
+    """Even-odd point-in-polygon test for many points against one ring."""
+    first = ring
+    second = np.roll(ring, -1, axis=0)
+    inside = np.zeros(len(points), dtype=bool)
+    for start in range(0, len(points), _RING_TEST_CHUNK):
+        chunk = points[start : start + _RING_TEST_CHUNK]
+        x = chunk[:, 0:1]
+        y = chunk[:, 1:2]
+        straddles = (first[:, 1] > y) != (second[:, 1] > y)
+        dy = second[:, 1] - first[:, 1]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            crossing_x = first[:, 0] + (y - first[:, 1]) * (second[:, 0] - first[:, 0]) / dy
+        crossings = straddles & (x < crossing_x)
+        inside[start : start + len(chunk)] = crossings.sum(axis=1) % 2 == 1
+    return inside
+
+
+def _distance_to_ring(points: np.ndarray, ring: np.ndarray) -> np.ndarray:
+    """Distance in pixels from each point to the nearest outline segment."""
+    first = ring
+    segment = np.roll(ring, -1, axis=0) - ring
+    lengths = np.maximum((segment**2).sum(axis=1), 1e-12)
+    distances = np.empty(len(points))
+    for start in range(0, len(points), _RING_TEST_CHUNK):
+        chunk = points[start : start + _RING_TEST_CHUNK]
+        relative = chunk[:, None, :] - first[None, :, :]
+        along = np.clip((relative * segment).sum(axis=2) / lengths, 0.0, 1.0)
+        nearest = relative - along[..., None] * segment
+        distances[start : start + len(chunk)] = np.sqrt((nearest**2).sum(axis=2)).min(axis=1)
+    return distances
+
+
+def _filter_stretched_triangles(
+    pose: CameraPose,
+    pixels: np.ndarray,
+    hits: np.ndarray,
+    faces: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray] | None:
     """Drop silhouette bridges, then pack only the vertices the patch uses.
 
-    Two independent checks: no edge may be longer than a plausible mask edge,
-    and no triangle may drop more than one storey. Both catch the same failure
-    - a mask touching a silhouette whose neighbouring pixels land on the ground
-    behind the roof - without discarding the part of the mask that is correct.
+    An edge's stretch is its length on the surface divided by the length the
+    same two rays would span at their mean depth on a wall facing the camera.
+    On one surface it is about 1/cos of the incidence angle; across a
+    silhouette, where one ray hits the roof and its neighbour the ground
+    behind, it is the depth jump over a few pixels' width, orders of magnitude
+    more. The test is a ratio, so it holds at any reconstruction scale, and it
+    replaces the former absolute edge and Z-span limits: those were in metres,
+    and the Z one also assumed Z is up, which is false for a reconstruction
+    without GPS. Triangles with a vertex that missed the mesh are dropped too.
     """
-    kept: list[tuple[int, int, int]] = []
-    for spec in specs:
-        corners = np.asarray(
-            [centroid[0] if index == -1 else vertices[index] for index in spec],
-            dtype=float,
-        )
-        edges = np.linalg.norm(corners - np.roll(corners, -1, axis=0), axis=1)
-        drops = float(np.ptp(corners[:, 2]))
-        if np.all(edges <= _MAX_PATCH_EDGE_METERS) and drops <= _MAX_PATCH_TRIANGLE_Z_SPAN_METERS:
-            kept.append(spec)
-    if not kept:
+    valid = np.isfinite(hits).all(axis=1)
+    faces = faces[valid[faces].all(axis=1)]
+    if len(faces) == 0:
         return None
 
-    used = sorted({index for spec in kept for index in spec})
-    remap = {index: position for position, index in enumerate(used)}
-    local_vertices = np.asarray(
-        [centroid[0] if index == -1 else vertices[index] for index in used],
-        dtype=float,
-    )
-    local_faces = np.asarray(
-        [[remap[index] for index in spec] for spec in kept], dtype=int
-    )
-    return local_vertices, local_faces
+    directions = _rays_from_pixels(pixels, pose)
+    depth = np.linalg.norm(hits - pose.origin, axis=1)
+    starts = faces.reshape(-1)
+    ends = np.roll(faces, -1, axis=1).reshape(-1)
+    cosine = np.clip(np.einsum("ij,ij->i", directions[starts], directions[ends]), -1.0, 1.0)
+    expected = (depth[starts] + depth[ends]) * np.sin(np.arccos(cosine) / 2.0)
+    actual = np.linalg.norm(hits[starts] - hits[ends], axis=1)
+    stretch = actual / np.maximum(expected, 1e-12)
+    keep = (stretch <= _MAX_PATCH_STRETCH).reshape(-1, 3).all(axis=1)
+    kept = faces[keep]
+    if len(kept) == 0:
+        return None
+
+    used, local_faces = np.unique(kept, return_inverse=True)
+    return hits[used], local_faces.reshape(-1, 3).astype(int)
 
 
 def _clean_ring(ring: np.ndarray) -> np.ndarray:
@@ -1178,16 +1437,50 @@ def _clean_ring(ring: np.ndarray) -> np.ndarray:
     return points[keep]
 
 
+#: Upper bound on ray x triangle pairs handed to trimesh in one call.
+#:
+#: The worker has no Embree, so trimesh's pure-Python intersector first lists,
+#: for every ray, each triangle whose box meets the ray's box - and keeps the
+#: whole list for all rays in memory at once, as Python ints and then several
+#: float arrays per pair. A ray that grazes the facade has a box spanning most
+#: of the mesh, so one mask ring of ~1600 points against a few hundred thousand
+#: triangles asks for hundreds of millions of pairs: on 2026-11-30 that is how a
+#: re-mapping took the 7.75 GB Docker VM and was killed. Casting the same rays in
+#: slices gives identical hits (each ray is independent) with bounded memory.
+_RAY_PAIR_BUDGET = 2_000_000
+
+
+def _first_hits(
+    mesh: Any, origin: np.ndarray, directions: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """``mesh.ray.intersects_location(..., multiple_hits=False)`` in slices.
+
+    Returns ``(locations, ray_indices, triangle_indices)`` with ray indices into
+    the full ``directions`` array, like the single call it replaces.
+    """
+    step = max(1, _RAY_PAIR_BUDGET // max(1, len(mesh.faces)))
+    locations: list[np.ndarray] = []
+    ray_indices: list[np.ndarray] = []
+    triangle_indices: list[np.ndarray] = []
+    for start in range(0, len(directions), step):
+        chunk = directions[start : start + step]
+        hit_locations, hit_rays, hit_triangles = mesh.ray.intersects_location(
+            np.tile(origin, (len(chunk), 1)), chunk, multiple_hits=False
+        )
+        locations.append(np.asarray(hit_locations, dtype=float).reshape(-1, 3))
+        ray_indices.append(np.asarray(hit_rays, dtype=int) + start)
+        triangle_indices.append(np.asarray(hit_triangles, dtype=int))
+    if not locations:
+        return np.empty((0, 3)), np.empty(0, dtype=int), np.empty(0, dtype=int)
+    return np.vstack(locations), np.concatenate(ray_indices), np.concatenate(triangle_indices)
+
+
 def _raycast_pixels(mesh: Any, pose: CameraPose, pixels: np.ndarray) -> np.ndarray:
     """First surface hit for each pixel, with NaN rows for missed rays."""
     directions = _rays_from_pixels(pixels, pose)
     if len(directions) == 0:
         return np.empty((0, 3), dtype=float)
-    locations, ray_indices, _ = mesh.ray.intersects_location(
-        np.tile(pose.origin, (len(directions), 1)),
-        directions,
-        multiple_hits=False,
-    )
+    locations, ray_indices, _ = _first_hits(mesh, pose.origin, directions)
     hits = np.full((len(pixels), 3), np.nan, dtype=float)
     if len(locations):
         # A ray can miss; `ray_indices` says which rows actually hit. Lift the
@@ -1204,10 +1497,9 @@ def _raycast_pixels(mesh: Any, pose: CameraPose, pixels: np.ndarray) -> np.ndarr
 def _triangulate_ring(ring: np.ndarray) -> list[tuple[int, int, int]]:
     """Ear-clipping triangulation of a simple 2D polygon.
 
-    Masks are already normalized rings in image space. Ear clipping preserves
-    their outline exactly, which is the point: a spall is filled, a crack stays
-    a narrow ribbon. The mask point counts are small (tens to a few hundred),
-    so the straightforward O(n^2) algorithm is comfortably fast here.
+    Only the fallback of `_mask_mesh_2d` now, for a point set Qhull rejects.
+    Ear clipping preserves the outline exactly, but its interior triangles are
+    long chords, which is why the grid triangulation replaced it.
     """
     if len(ring) < 3:
         return []
@@ -1240,8 +1532,8 @@ def _triangulate_ring(ring: np.ndarray) -> list[tuple[int, int, int]]:
                 ear_found = True
                 break
         if not ear_found:
-            # Self-intersection or a degenerate spike: the caller's centroid
-            # fan is a better last resort than a corrupt triangulation.
+            # Self-intersection or a degenerate spike: no patch is better than
+            # a corrupt triangulation.
             return []
         guard += 1
         if guard > len(points) * 2:
@@ -1308,9 +1600,7 @@ def _surface_weight(mesh: Any, pose: CameraPose, rings: Sequence[np.ndarray]) ->
     if len(pixels) == 0:
         return 0.0
     directions = _rays_from_pixels(pixels, pose)
-    locations, ray_indices, triangle_indices = mesh.ray.intersects_location(
-        np.tile(pose.origin, (len(directions), 1)), directions, multiple_hits=False
-    )
+    locations, ray_indices, triangle_indices = _first_hits(mesh, pose.origin, directions)
     if len(locations) == 0:
         return 0.0
     normals = mesh.face_normals[np.asarray(triangle_indices, dtype=int)]
@@ -1328,8 +1618,9 @@ def _single_member(member: MappedDefect) -> tuple[np.ndarray, np.ndarray]:
     frame that saw it and writing all of those decals produced a copy per photo
     - four spalls around one wall fixture, several parallel crack lines - which
     reads as extra damage that is not there. The frame with the best surface
-    angle is the one whose mask is most trustworthy, and its own decal is the
-    area the inspector marked on that photo, so that decal is the mask. The
+    angle times covered area (see `_prepare_groups`) is the one whose mask is
+    most trustworthy and most complete, and its own decal is the area the
+    inspector marked on that photo, so that decal is the mask. The
     other frames still decide the defect's class and its group membership; they
     no longer add geometry.
     """
@@ -1337,6 +1628,15 @@ def _single_member(member: MappedDefect) -> tuple[np.ndarray, np.ndarray]:
         np.asarray(member.vertices, dtype=float),
         np.asarray(member.faces, dtype=int),
     )
+
+
+def _patch_area(vertices: np.ndarray, faces: np.ndarray) -> float:
+    """Surface area of a decal patch in square metres."""
+    if len(vertices) == 0 or len(faces) == 0:
+        return 0.0
+    corners = np.asarray(vertices, dtype=float)[np.asarray(faces, dtype=int)]
+    normals = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
+    return float(0.5 * np.linalg.norm(normals, axis=1).sum())
 
 
 def _ring_pixels(rings: Sequence[np.ndarray]) -> np.ndarray:
@@ -1385,7 +1685,19 @@ def _prepare_groups(mapped: Sequence[MappedDefect]) -> list[PreparedGroup]:
 
     prepared: list[PreparedGroup] = []
     for members in grouped.values():
-        anchor = max(members, key=lambda member: (member.weight, len(member.vertices)))
+        # Weight alone is a near tie between frames that all face the wall, so
+        # it used to pick whichever member was a hair more frontal - on the Old
+        # building column that was a 0.02 m^2 fragment from frame 0070 instead
+        # of the 0066 mask covering the whole column. Scaling by the decal's own
+        # surface area keeps the most frontal frame among comparable masks but
+        # never trades the full defect for a speck of it.
+        anchor = max(
+            members,
+            key=lambda member: (
+                member.weight * _patch_area(member.vertices, member.faces),
+                len(member.vertices),
+            ),
+        )
         group_vertices, group_faces = _single_member(anchor)
         if len(group_vertices) == 0 or len(group_faces) == 0:
             continue
