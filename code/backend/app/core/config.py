@@ -118,16 +118,32 @@ class Settings(BaseSettings):
     # not actually present, so CUDA is opted into rather than probed for.
     YOLO_DEVICE: str = "cpu"
     # Inference parameters as validated experimentally by the project author.
-    # They are deliberately NOT Ultralytics' defaults (0.25 / 0.5): defect
-    # detection on the facade frames was tuned at these values, and the whole
-    # pipeline and the site's reported results depend on them.
-    YOLO_CONFIDENCE_THRESHOLD: float = 0.01
+    # They are deliberately NOT Ultralytics' defaults (0.25 / 0.5). The
+    # confidence threshold was 0.01 until 2026-11-30; on real UAV facade frames
+    # that covered whole frames with dozens of tiny false cracks (railings,
+    # window and door frames, roof tiles). 0.05 was chosen on eight test frames
+    # (four DJI sorties, four UAV2K): it removes most of that noise and keeps
+    # the cornice/gable cracks and all four tile-spalling patches of B04_0050.
+    # 0.10 is cleaner but loses one of those patches; 0.15+ also drops the B02
+    # crack (0.14).
+    YOLO_CONFIDENCE_THRESHOLD: float = 0.05
     YOLO_IOU_THRESHOLD: float = 0.7
     YOLO_IMAGE_SIZE: int = 1280
     #: Decode masks back to the *original* frame resolution instead of the
     #: (letterboxed) inference size, so the polygons stored and drawn follow the
     #: real defect boundary rather than the network input scale.
     YOLO_RETINA_MASKS: bool = True
+    #: Longest side, in pixels, of the frame the detector is given; larger frames
+    #: are downscaled first (0 disables this). Retina masks are decoded at the
+    #: frame's own resolution as one uint8 plane per detection, so their memory
+    #: grows with pixels x detections: on 8192x6144 (50 MP) DJI frames with
+    #: 40-90 detections at conf 0.01 the detection child needed more RAM than the
+    #: Docker VM has and was SIGKILLed (`exit -9`), failing whole chunks. 4096 is
+    #: the frame size of the earlier sorties the pipeline was run on (4096x3072).
+    #: The network input stays `YOLO_IMAGE_SIZE` either way, and masks are stored
+    #: normalised, so nothing downstream changes; only polygon detail above the
+    #: mask prototypes' own resolution is given up.
+    YOLO_MAX_INPUT_SIDE: int = 4096
     #: Upper bound per frame, so one pathological prediction cannot flood the DB.
     YOLO_MAX_DETECTIONS_PER_IMAGE: int = 300
     #: When the weights are missing, emit synthetic defects instead of failing
@@ -175,6 +191,15 @@ class Settings(BaseSettings):
     NODEODM_FEATURE_QUALITY: str = "medium"
     NODEODM_PC_QUALITY: str = "lowest"
     NODEODM_MESH_SIZE: int = 50_000
+    #: Longest side, in pixels, of the frames handed to NodeODM; larger frames are
+    #: sent as downscaled copies with their EXIF/XMP kept (0 sends originals).
+    #: A 91-frame sortie of 8192x6144 (50 MP) DJI frames ran the Docker VM out of
+    #: memory: the kernel killed the worker mid-reconstruction, the redelivered
+    #: task started a second ODM run beside the first, and that run failed. 4096
+    #: is the frame size of the earlier sortie that reconstructed (4096x3072).
+    #: The stored frames are untouched, and the solved cameras are kept in
+    #: normalised units, so the 2D->3D mapping is unaffected.
+    NODEODM_MAX_IMAGE_SIDE: int = 4096
     # Only the 3D asset is wanted, so the orthophoto and the PDF report are
     # skipped - they are pure extra work for this pipeline.
     #
@@ -254,8 +279,12 @@ class Settings(BaseSettings):
     # hundreds of high-resolution frames, so the limits are generous but finite:
     # an unbounded request is a cheap denial-of-service.
     UPLOAD_MAX_FILES_PER_REQUEST: int = 100
-    UPLOAD_MAX_FILE_BYTES: int = 25 * 1024 * 1024  # 25 MiB
-    #: A profile photo is drawn at 256 px at most; a drone frame's 25 MiB budget
+    #: Full-resolution DJI frames (e.g. Mavic 3 Enterprise, Matrice 30/300
+    #: payloads) are routinely 25-30 MB and larger, so the old 25 MiB cap
+    #: rejected real sorties. 200 MiB lets any single still through while still
+    #: bounding one part of a multipart request.
+    UPLOAD_MAX_FILE_BYTES: int = 200 * 1024 * 1024  # 200 MiB
+    #: A profile photo is drawn at 256 px at most; a drone frame's 200 MiB budget
     #: would only let a phone's full-size original through for nothing.
     AVATAR_MAX_FILE_BYTES: int = 5 * 1024 * 1024  # 5 MiB
 

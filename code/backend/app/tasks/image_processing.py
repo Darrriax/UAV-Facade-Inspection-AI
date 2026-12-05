@@ -84,7 +84,11 @@ from app.services.camera_pitch import (
     read_gimbal_pitch,
 )
 from app.services.image import ImageService as _ImageService
-from app.services.inference import DetectedDefect, detect_many_in_subprocess
+from app.services.inference import (
+    DetectedDefect,
+    FrameInferenceResult,
+    detect_many_in_subprocess,
+)
 from app.tasks.celery_app import BUILD_MODEL3D_TASK, PROCESS_IMAGES_TASK, celery_app
 from app.tasks.model3d_build_task import _download, _stop_requested
 
@@ -347,11 +351,22 @@ def process_images_task(
                     project_id,
                     len(to_detect),
                 )
-                for image_id, _ in to_detect:
+                if len(to_detect) == 1:
+                    image_id, _ = to_detect[0]
                     counts["failed"] += 1
                     _mark_failed(image_id, f"inference failed: {exc}")
                     handled.add(image_id)
-                continue
+                    continue
+                # The child died for the whole chunk (an OOM kill takes every
+                # frame in it down), so one heavy frame used to fail up to three
+                # good neighbours. Each frame gets one run of its own instead,
+                # and only a frame that fails alone is marked failed.
+                results = []
+                for image_id, path in to_detect:
+                    try:
+                        results.extend(detect_many_in_subprocess([(path, str(image_id))]))
+                    except Exception as single_exc:  # noqa: BLE001
+                        results.append(FrameInferenceResult(error=str(single_exc)))
 
             if len(results) != len(to_detect):
                 logger.error(

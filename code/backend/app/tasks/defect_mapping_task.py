@@ -17,6 +17,7 @@ from app.core.storage import get_image_storage, get_model_storage
 from app.db.database import SessionLocal
 from app.services.defect_mapping import DefectMappingError, DefectMappingService
 from app.tasks.celery_app import MAP_DEFECTS_3D_TASK, celery_app
+from app.tasks.mapping_queue import release_mapping_slot
 
 logger = get_task_logger(__name__)
 
@@ -25,7 +26,18 @@ logger = get_task_logger(__name__)
 MAX_MAPPING_RETRIES = 3
 
 
-@celery_app.task(bind=True, name=MAP_DEFECTS_3D_TASK, max_retries=MAX_MAPPING_RETRIES)
+# `reject_on_worker_lost=False` overrides the app-wide redelivery for this task
+# only. A re-mapping whose process is killed (the kernel's OOM killer, in
+# practice) is acknowledged and logged as failed instead of being put back on
+# the queue: put back, it ran out of memory again on every attempt, forever, and
+# the analysis queued behind it never started (2026-11-30). The overlay is
+# derived data; the next mask edit or model build queues it again.
+@celery_app.task(
+    bind=True,
+    name=MAP_DEFECTS_3D_TASK,
+    max_retries=MAX_MAPPING_RETRIES,
+    reject_on_worker_lost=False,
+)
 def map_defects_3d_task(self, project_id: str) -> dict[str, object]:
     """Rebuild a project's 3D defect groups from its verified masks.
 
@@ -34,6 +46,9 @@ def map_defects_3d_task(self, project_id: str) -> dict[str, object]:
     itself. A mesh that cannot be decoded is reported and leaves the previous
     overlay untouched (see ``DefectMappingService.rebuild``).
     """
+    # Edits from this moment on are not in the database read below, so they
+    # must be able to queue a run of their own.
+    release_mapping_slot(project_id)
     try:
         parsed_project_id = uuid.UUID(project_id)
     except ValueError:
