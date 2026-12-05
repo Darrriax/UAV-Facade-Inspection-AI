@@ -12,5 +12,3 @@ __pycache__/
 .env
 .env.local
 
-# Trained weights: the worker mounts them from the host at model/best.pt
-model/
