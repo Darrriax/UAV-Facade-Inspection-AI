@@ -150,7 +150,7 @@ export function listProjectImages(
 
 /** Limits enforced by the API; mirrored here so the wizard can warn up front. */
 export const MAX_FILES_PER_UPLOAD = 100
-export const MAX_FILE_BYTES = 25 * 1024 * 1024
+export const MAX_FILE_BYTES = 200 * 1024 * 1024
 export const ACCEPTED_IMAGE_TYPES = 'image/jpeg,image/png,image/tiff,image/webp'
 
 /**

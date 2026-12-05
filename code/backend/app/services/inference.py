@@ -248,8 +248,18 @@ class InferenceService:
         # defaults, and nothing re-applies defaults downstream of here: the
         # polygons below are read straight off the result of this one call.
         if region is None:
+            # Decoded here (cv2, the loader Ultralytics uses for paths) so a frame
+            # larger than YOLO_MAX_INPUT_SIDE can be downscaled first (see config).
+            source: Any = str(image_path)
+            if settings.YOLO_MAX_INPUT_SIDE > 0:
+                import cv2
+
+                frame = cv2.imread(str(image_path))
+                if frame is None:
+                    raise ValueError(f"could not read image {image_path.name}")
+                source = _fit_to_side(frame, settings.YOLO_MAX_INPUT_SIDE)
             results = model.predict(
-                source=str(image_path),
+                source=source,
                 imgsz=settings.YOLO_IMAGE_SIZE,
                 conf=settings.YOLO_CONFIDENCE_THRESHOLD,
                 iou=settings.YOLO_IOU_THRESHOLD,
@@ -273,7 +283,7 @@ class InferenceService:
         crop_height, crop_width = crop.shape[:2]
 
         results = model.predict(
-            source=crop,
+            source=_fit_to_side(crop, settings.YOLO_MAX_INPUT_SIDE),
             imgsz=settings.YOLO_IMAGE_SIZE,
             conf=settings.YOLO_CONFIDENCE_THRESHOLD,
             iou=settings.YOLO_IOU_THRESHOLD,
@@ -463,6 +473,24 @@ class InferenceService:
         return polygon if len(polygon) >= MIN_POLYGON_POINTS else []
 
 
+def _fit_to_side(frame: Any, max_side: int) -> Any:
+    """Downscale a BGR frame so its longest side is at most ``max_side``.
+
+    Returns the frame unchanged when it already fits or ``max_side`` is 0.
+    ``INTER_AREA`` because this is a pure reduction and it does not alias thin
+    cracks the way nearest or bilinear sampling does.
+    """
+    height, width = frame.shape[:2]
+    longest = max(height, width)
+    if max_side <= 0 or longest <= max_side:
+        return frame
+    import cv2
+
+    scale = max_side / longest
+    size = (max(1, round(width * scale)), max(1, round(height * scale)))
+    return cv2.resize(frame, size, interpolation=cv2.INTER_AREA)
+
+
 # --------------------------------------------------------------- child process
 def detect_many_in_subprocess(
     frames: Sequence[tuple[Path, str]],
@@ -539,6 +567,13 @@ def detect_many_in_subprocess(
         )
         if completed.returncode != 0 or not result_path.exists():
             detail = (completed.stderr or completed.stdout or "").strip()[-2000:]
+            if completed.returncode == -9:
+                # SIGKILL leaves no traceback, so say what it almost always is.
+                raise RuntimeError(
+                    "detection process was killed (SIGKILL), most likely out of "
+                    "memory: the frame is too large for the RAM available to the "
+                    "worker (see YOLO_MAX_INPUT_SIDE)"
+                )
             raise RuntimeError(
                 f"detection process failed (exit {completed.returncode}): {detail}"
             )

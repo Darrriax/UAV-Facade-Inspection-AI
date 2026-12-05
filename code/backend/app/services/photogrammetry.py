@@ -41,12 +41,65 @@ MESH_SIDECAR_SUFFIXES: tuple[str, ...] = (".obj", ".mtl", ".png", ".jpg", ".jpeg
 MESH_3D_STAGE = "odm_texturing"
 MESH_25D_STAGE = "odm_texturing_25d"
 
-#: The two OpenSfM files that make 3D masks exact, stored next to the model.
-#: ``run_opensfm`` moves the georeferenced reconstruction over
-#: ``reconstruction.json`` (keeping the topocentric one as
-#: ``reconstruction.topocentric.json``); ``camera_models.json`` holds the
-#: intrinsics.
-RECONSTRUCTION_FILES: tuple[str, ...] = ("camera_models.json", "reconstruction.json")
+#: The two files from NodeODM's ``all.zip`` that make 3D masks exact, stored
+#: next to the model as ``{stored name: path inside the output}``.
+#: ``odm_report/shots.geojson`` holds every shot after bundle adjustment (centre
+#: in absolute UTM, rotation in the mesh's frame) under its uploaded file name;
+#: ``cameras.json`` holds the solved intrinsics. OpenSfM's own
+#: ``opensfm/reconstruction.json`` carries the same poses, but NodeODM's default
+#: ``all.zip`` has no ``opensfm`` folder: looking for it there is why every model
+#: built by the worker before 2026-12-01 has no stored poses. The task now asks
+#: for it explicitly (``NODEODM_OUTPUTS``), see ``OPENSFM_FILES``.
+RECONSTRUCTION_FILES: dict[str, str] = {
+    "cameras.json": "cameras.json",
+    "shots.geojson": "odm_report/shots.geojson",
+}
+
+#: OpenSfM's own solved cameras, stored next to the model as well. ODM writes
+#: ``shots.geojson`` only when it can put the shots on a map: for a sortie
+#: without GPS (UAV2K) with ``skip-orthophoto`` it writes none, and these two
+#: files are the only record of where each photo was taken. They are in the
+#: mesh's own frame either way: for a georeferenced run ``export_geocoords``
+#: rewrote ``reconstruction.json`` with the UTM offset (the GLB's
+#: ``CESIUM_RTC``) subtracted, and without GPS both stay in OpenSfM's local
+#: frame. Shot keys are the uploaded file names.
+OPENSFM_FILES: dict[str, str] = {
+    "camera_models.json": "opensfm/camera_models.json",
+    "reconstruction.json": "opensfm/reconstruction.json",
+}
+
+#: What NodeODM puts into ``all.zip``. Its default list (``libs/Task.js``,
+#: NodeODM for ODM 3.6) leaves out the ``opensfm`` folder, and a task's
+#: ``outputs`` replaces that list rather than extending it, so the default is
+#: repeated here with the two OpenSfM files added.
+NODEODM_OUTPUTS: tuple[str, ...] = (
+    "odm_orthophoto/odm_orthophoto.tif",
+    "odm_orthophoto/odm_orthophoto.tfw",
+    "odm_orthophoto/odm_orthophoto.png",
+    "odm_orthophoto/odm_orthophoto.wld",
+    "odm_orthophoto/odm_orthophoto.mbtiles",
+    "odm_orthophoto/odm_orthophoto.kmz",
+    "odm_orthophoto/odm_orthophoto_extent.dxf",
+    "odm_orthophoto/cutline.gpkg",
+    "odm_georeferencing",
+    "odm_texturing",
+    "odm_dem/dsm.tif",
+    "odm_dem/dtm.tif",
+    "dsm_tiles",
+    "dtm_tiles",
+    "odm_dem/dsm.euclideand.tif",
+    "odm_dem/dtm.euclideand.tif",
+    "orthophoto_tiles",
+    "potree_pointcloud",
+    "entwine_pointcloud",
+    "3d_tiles",
+    "images.json",
+    "cameras.json",
+    "task_output.txt",
+    "log.json",
+    "odm_report",
+    *OPENSFM_FILES.values(),
+)
 
 
 class PhotogrammetryError(Exception):
@@ -197,7 +250,12 @@ class PhotogrammetryService:
         )
 
         try:
-            task = node.create_task([str(path) for path in image_paths], options=options)
+            image_paths = _fit_frames(image_paths, workdir, settings.NODEODM_MAX_IMAGE_SIDE)
+            task = node.create_task(
+                [str(path) for path in image_paths],
+                options=options,
+                outputs=list(NODEODM_OUTPUTS),
+            )
         except Exception as exc:  # noqa: BLE001 - transport/validation failure
             logger.error("NodeODM rejected the task for project %s: %s", project_id, exc)
             self.last_error = f"NodeODM rejected the task: {exc}"
@@ -392,50 +450,50 @@ class PhotogrammetryService:
         return mesh_key
 
     def _upload_reconstruction(self, project_id: Any, output_dir: Path) -> None:
-        """Keep OpenSfM's solved cameras next to the model. Never raises.
+        """Keep ODM's solved cameras next to the model. Never raises.
 
-        ``reconstruction.json`` holds every shot after bundle adjustment, in the
-        same frame as the exported mesh: ``export_geocoords`` subtracts the UTM
-        offsets that the GLB's ``CESIUM_RTC`` centre repeats.
-        ``camera_models.json`` holds the intrinsics. Projecting a mask with
-        those poses reproduces the geometry the mesh was built from, while EXIF
-        GPS and gimbal angles are per-frame estimates that can be a metre off -
-        which is what shifts a mask along a facade.
+        ``shots.geojson`` holds every shot after bundle adjustment, in the same
+        frame as the exported mesh: its centres are absolute UTM, and the GLB's
+        ``CESIUM_RTC`` centre is the UTM offset subtracted from the vertices.
+        ``cameras.json`` holds the intrinsics. Projecting a mask with those poses
+        reproduces the geometry the mesh was built from, while the EXIF gimbal
+        yaw is a compass reading: on the Old building sortie of 2026-11-30 it was
+        11-20 degrees off the solved heading, which moved every 3D mark metres
+        along the facade.
+
+        OpenSfM's ``reconstruction.json`` and ``camera_models.json`` (see
+        ``OPENSFM_FILES``) are stored too. ODM writes ``shots.geojson`` only for
+        a georeferenced run, so for a sortie without GPS they are the only
+        solved poses, in the same local frame as that run's mesh.
 
         A missing file only costs that accuracy, never the model, so it is
-        logged and skipped. Nothing is stored when ODM did not georeference the
-        reconstruction: those poses would be in a different frame than the mesh,
-        and a wrong frame is worse than the EXIF fallback.
+        logged and skipped. Each pair is stored or skipped on its own.
         """
-        opensfm = output_dir / "opensfm"
         prefix = f"projects/{project_id}/3d"
-        if not (opensfm / "reconstruction.topocentric.json").is_file():
-            logger.warning(
-                "NodeODM output for project %s is not georeferenced; not storing camera poses",
-                project_id,
-            )
-            return
-
-        # Cameras first: a reconstruction without intrinsics is unusable, and
-        # the mapping treats that pair as an error rather than a silent fallback.
-        for name in RECONSTRUCTION_FILES:
-            path = opensfm / name
-            if not path.is_file():
+        for files in (RECONSTRUCTION_FILES, OPENSFM_FILES):
+            missing = [
+                relative for relative in files.values() if not (output_dir / relative).is_file()
+            ]
+            if missing:
                 logger.warning(
-                    "NodeODM output for project %s has no opensfm/%s; 3D masks will use "
-                    "EXIF poses",
+                    "NodeODM output for project %s has no %s; not storing %s",
                     project_id,
-                    name,
+                    ", ".join(missing),
+                    " / ".join(files),
                 )
-                return
-            try:
-                self._upload_file(path, f"{prefix}/{name}", "application/json")
-            except Exception:  # noqa: BLE001 - the model is already stored
-                logger.warning(
-                    "Could not store opensfm/%s for project %s", name, project_id, exc_info=True
-                )
-                return
-            logger.info("Stored opensfm/%s for project %s", name, project_id)
+                continue
+            # Intrinsics first: shots without them are unusable, and the mapping
+            # treats that half of a pair as an error rather than a silent fallback.
+            for name, relative in files.items():
+                path = output_dir / relative
+                try:
+                    self._upload_file(path, f"{prefix}/{name}", "application/json")
+                except Exception:  # noqa: BLE001 - the model is already stored
+                    logger.warning(
+                        "Could not store %s for project %s", relative, project_id, exc_info=True
+                    )
+                    break
+                logger.info("Stored %s for project %s", relative, project_id)
 
     def _upload_file(self, path: Path, key: str, content_type: str) -> None:
         with path.open("rb") as handle:
@@ -585,3 +643,75 @@ class PhotogrammetryService:
 
 
 __all__ = ["ProcessingStopped", "PhotogrammetryError", "PhotogrammetryService"]
+
+
+# ------------------------------------------------------------ frame downscale
+#: EXIF tags that hold pixel counts and so must follow a resize: OpenSfM reads
+#: the image size from ExifImageWidth/Length before the pixels, and ODM derives
+#: the sensor width from FocalPlaneX/YResolution (pixels per unit).
+_EXIF_IFD = 0x8769
+_PIXEL_X_DIMENSION = 0xA002
+_PIXEL_Y_DIMENSION = 0xA003
+_FOCAL_PLANE_X_RESOLUTION = 0xA20E
+_FOCAL_PLANE_Y_RESOLUTION = 0xA20F
+
+
+def _fit_frames(image_paths: Sequence[Path], workdir: Path, max_side: int) -> list[Path]:
+    """Downscaled copies of the frames larger than ``max_side`` (see config).
+
+    A copy keeps its original file name, because OpenSfM names each solved
+    shot after its file and the 2D->3D mapping finds a frame's camera by that
+    name. EXIF (with the pixel-count tags rescaled) and DJI's XMP (GPS
+    altitude, gimbal angles) are carried over, since ODM reads both. A frame
+    that cannot be resized is sent as it is.
+    """
+    if max_side <= 0:
+        return list(image_paths)
+
+    from PIL import Image
+
+    out_dir = workdir / "odm_input"
+    fitted: list[Path] = []
+    resized = 0
+    for path in image_paths:
+        try:
+            with Image.open(path) as image:
+                width, height = image.size
+                if max(width, height) <= max_side:
+                    fitted.append(path)
+                    continue
+                scale = max_side / max(width, height)
+                size = (max(1, round(width * scale)), max(1, round(height * scale)))
+
+                exif = image.getexif()
+                ifd = exif.get_ifd(_EXIF_IFD)
+                if _PIXEL_X_DIMENSION in ifd:
+                    ifd[_PIXEL_X_DIMENSION] = size[0]
+                if _PIXEL_Y_DIMENSION in ifd:
+                    ifd[_PIXEL_Y_DIMENSION] = size[1]
+                for tag in (_FOCAL_PLANE_X_RESOLUTION, _FOCAL_PLANE_Y_RESOLUTION):
+                    if tag in ifd:
+                        ifd[tag] = float(ifd[tag]) * scale
+
+                extra: dict[str, Any] = {}
+                if image.info.get("xmp"):
+                    extra["xmp"] = image.info["xmp"]
+                if image.info.get("icc_profile"):
+                    extra["icc_profile"] = image.info["icc_profile"]
+
+                out_dir.mkdir(exist_ok=True)
+                target = out_dir / path.name
+                image.convert("RGB").resize(size, Image.Resampling.LANCZOS).save(
+                    target, "JPEG", quality=95, exif=exif.tobytes(), **extra
+                )
+            fitted.append(target)
+            resized += 1
+        except Exception:  # noqa: BLE001 - an original frame is still a valid input
+            logger.warning(
+                "Could not downscale %s for NodeODM; sending it as is", path.name, exc_info=True
+            )
+            fitted.append(path)
+
+    if resized:
+        logger.info("Downscaled %d frame(s) to a %d px longest side for NodeODM", resized, max_side)
+    return fitted

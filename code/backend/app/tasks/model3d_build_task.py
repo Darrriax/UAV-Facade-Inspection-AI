@@ -41,7 +41,12 @@ STOP_CHECK_INTERVAL = 25
 
 
 # --------------------------------------------------- standalone reconstruction
-@celery_app.task(bind=True, name=BUILD_MODEL3D_TASK)
+# No redelivery after a killed process (`reject_on_worker_lost=False`): a
+# redelivered build reruns the whole NodeODM reconstruction - tens of minutes -
+# and, when the kill was the OOM killer, dies the same way again. The project's
+# flag is closed out by the stale-heartbeat check instead
+# (`MODEL3D_STALE_AFTER_SECONDS`), and the 3D page offers a new build.
+@celery_app.task(bind=True, name=BUILD_MODEL3D_TASK, reject_on_worker_lost=False)
 def build_model3d_task(self, project_id: str) -> dict[str, object]:
     """Celery entry point: run the build, and never leave its flag standing.
 
@@ -271,25 +276,16 @@ def _build_model(
             # when the 3D page opens a patch's photo.
             DefectService(session, get_image_storage()),
         ).register(project_id, key)
-        # The mesh exists, so the verified masks can be projected onto it. The
-        # projection is part of the 3D feature but deliberately not part of
-        # this model's success: a mapping failure must not turn a completed
-        # reconstruction into a failed task, and the next mask edit queues the
-        # same work again.
-        try:
-            from app.services.defect_mapping import DefectMappingService
+    # The mesh exists, so the verified masks can be projected onto it - as a
+    # task of its own, queued rather than run here. It used to run inline, and
+    # on 2026-11-30 it ran out of memory right after a mesh was stored: the
+    # kernel killed the whole build, so the project kept "building, 95%" for a
+    # model that was already stored, and the build was redelivered to rerun
+    # NodeODM from scratch. Queued, a mapping failure costs only the overlay,
+    # and the model's success never depends on it.
+    from app.tasks.mapping_queue import queue_defect_mapping
 
-            stats = DefectMappingService(
-                session, get_image_storage(), get_model_storage()
-            ).rebuild(project_id)
-            logger.info(
-                "Project %s: 3D defect mapping %d group(s) from %d defect(s)",
-                project_id,
-                stats.groups,
-                stats.mapped_defects,
-            )
-        except Exception:  # noqa: BLE001 - mapping is optional; the model is not
-            logger.exception("Project %s: could not map defects onto the new model", project_id)
+    queue_defect_mapping(project_id)
     if build is not None:
         # 100 means "in storage", which is exactly when this page's next poll
         # finds a model rather than a percentage.

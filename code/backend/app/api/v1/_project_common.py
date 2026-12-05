@@ -21,7 +21,9 @@ from app.core.config import settings
 from app.core.storage import ALLOWED_IMAGE_SUFFIXES, CONTENT_TYPE_SUFFIX
 from app.db.models import Project
 from app.services.image import IncomingImage
-from app.tasks.celery_app import MAP_DEFECTS_3D_TASK, PROCESS_IMAGES_TASK, celery_app
+from app.tasks.celery_app import PROCESS_IMAGES_TASK, celery_app
+# Re-exported for the defect routers; it lives with the worker side of the guard.
+from app.tasks.mapping_queue import queue_defect_mapping  # noqa: F401
 
 logger = logging.getLogger(__name__)
 
@@ -88,7 +90,7 @@ def _is_readable_image(fileobj: BinaryIO) -> bool:
     be stored, analysed, and reported as a frame with no defects - a false
     "clean" result. Pillow reads the header and checks the file structure
     (``verify`` does not decode the pixels, so this stays cheap even for a
-    25 MB frame). MPO is what Pillow calls a JPEG with an embedded preview, as
+    30 MB frame). MPO is what Pillow calls a JPEG with an embedded preview, as
     some DJI cameras write. Rewound afterwards: the caller streams the file on.
     """
     from PIL import Image
@@ -238,56 +240,3 @@ def _dispatch_processing(project_id: uuid.UUID, *, build_model3d: bool = True) -
             "broker is back."
         ),
     )
-
-
-#: How long edits are collected into one 3D re-mapping. The task is queued with
-#: this delay, and further edits inside the window queue nothing: the task reads
-#: the database when it runs, so it already includes them.
-MAPPING_DEBOUNCE_SECONDS = 5
-
-
-def _claim_mapping_slot(project_id: uuid.UUID) -> bool:
-    """True if no re-mapping of this project is already waiting to run.
-
-    A Redis key with a TTL equal to the task's delay: set-if-absent succeeds for
-    the first edit of a window and fails for the rest. If Redis cannot be
-    reached the answer is True - an extra re-mapping is harmless, a missed one
-    leaves the 3D overlay stale.
-    """
-    try:
-        import redis
-
-        client = redis.Redis.from_url(settings.celery_broker_url, socket_timeout=1)
-        return bool(
-            client.set(
-                f"facade:map3d:pending:{project_id}", "1", nx=True, ex=MAPPING_DEBOUNCE_SECONDS
-            )
-        )
-    except Exception:  # noqa: BLE001 - the guard is an optimisation only
-        logger.warning("Could not reach Redis for the 3D mapping guard", exc_info=True)
-        return True
-
-
-def queue_defect_mapping(project_id: uuid.UUID) -> None:
-    """Ask the worker to refresh a project's 3D defect patches, best-effort.
-
-    A mask edit must never fail because the broker is down: the 2D review is
-    the durable record, and the 3D overlay is derived data that the next edit
-    or model build queues again. The worker task itself no-ops when the project
-    has no mesh.
-
-    One re-mapping per burst of edits: the endpoints call this once per user
-    action (a batch), and `_claim_mapping_slot` folds actions that follow each
-    other within a few seconds into the same delayed task. Previously confirming
-    one object of seven detections queued seven full re-mappings.
-    """
-    if not _claim_mapping_slot(project_id):
-        return
-    try:
-        celery_app.send_task(
-            MAP_DEFECTS_3D_TASK, args=[str(project_id)], countdown=MAPPING_DEBOUNCE_SECONDS
-        )
-    except Exception:  # noqa: BLE001 - derived overlay, never a reason to reject the edit
-        logger.warning(
-            "Could not queue 3D defect mapping for project %s", project_id, exc_info=True
-        )
