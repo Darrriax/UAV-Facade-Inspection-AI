@@ -16,6 +16,12 @@
 - [Щоденник практики](docs/ІК-51мп_ЯковенкоДО.docx)
 - [Інструкція із запуску системи](RUNBOOK.md) — увесь стек однією командою `docker compose up -d --build`
 
+---
+
+## 🎬 Демонстрація роботи системи
+
+![ezgif.com-video-to-gif-converter.gif](..%2F..%2FDesktop%2Fezgif.com-video-to-gif-converter.gif)
+
 ___
 
 ## 🗓 Календарний план
