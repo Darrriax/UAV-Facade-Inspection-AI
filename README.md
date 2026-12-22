@@ -20,7 +20,7 @@
 
 ## 🎬 Демонстрація роботи системи
 
-![ezgif.com-video-to-gif-converter.gif](..%2F..%2FDesktop%2Fezgif.com-video-to-gif-converter.gif)
+![video.gif](docs-additional/video.gif)
 
 ___
 
